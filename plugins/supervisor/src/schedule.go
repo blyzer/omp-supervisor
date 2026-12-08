@@ -44,6 +44,9 @@ type Schedule struct {
 
 	Tools   []string `json:"tools,omitempty"`
 	MaxCost string   `json:"max_cost,omitempty"`
+
+	IdempotencyKey   string `json:"idempotency_key,omitempty"`
+	IdempotencyScope string `json:"idempotency_scope,omitempty"`
 }
 
 type ScheduleStore struct {
@@ -278,6 +281,37 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	idempotencyKey, err := idempotencyKeyArg(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	idempotencyScopeID := ""
+	reserved := false
+	if idempotencyKey != "" {
+		if globalIdempotency == nil {
+			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil
+		}
+		idempotencyScopeID = idempotencyScope(callerFrom(ctx))
+		scheduleID, fresh, err := globalIdempotency.begin(idempotencySchedule, idempotencyScopeID, idempotencyKey, scheduleFingerprint(args))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if !fresh {
+			stored := globalSchedules.get(scheduleID)
+			if stored == nil {
+				return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q created schedule %s, which is no longer retained", idempotencyKey, scheduleID)), nil
+			}
+			return scheduleReceipt(stored, currentJobStatus(stored.TargetJobID), true)
+		}
+		reserved = true
+		// Any return before the schedule is stored releases the key.
+		defer func() {
+			if reserved {
+				globalIdempotency.abort(idempotencySchedule, idempotencyScopeID, idempotencyKey)
+			}
+		}()
+	}
+
 	targetID := getJobID(args)
 	if targetID == "" {
 		return mcp.NewToolResultError("job_id is required (the job to wait for)"), nil
@@ -296,7 +330,7 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	}
 	parentAgentID := getStringArg(args, "parent_agent_id", "")
 	notifyOnCompletion := getBoolArg(args, "notify_on_completion", false)
-	if err := validateCompletionNotification(notifyOnCompletion, parentAgentID); err != nil {
+	if err := validateCompletionNotification(notifyOnCompletion, parentAgentID, callerFrom(ctx)); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
@@ -359,11 +393,17 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		CallerModels:       callerModels,
 		Tools:              targetTools,
 		MaxCost:            targetMaxCost,
+		IdempotencyKey:     idempotencyKey,
+		IdempotencyScope:   idempotencyScopeID,
 	}
 	if err := preflightLaunch(sch.spec()); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	globalSchedules.add(sch)
+	if reserved {
+		reserved = false
+		globalIdempotency.finish(idempotencySchedule, idempotencyScopeID, idempotencyKey, sch.ID)
+	}
 
 	if targetStatus != "running" || !targetAlive {
 		globalSchedules.onJobTerminal(targetID)
@@ -373,7 +413,25 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if stored == nil {
 		stored = sch
 	}
+	return scheduleReceipt(stored, targetStatus, false)
+}
 
+// currentJobStatus is a job's status now, or "" when it is no longer retained.
+func currentJobStatus(jobID string) string {
+	job := globalStore.get(jobID)
+	if job == nil {
+		return ""
+	}
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	return job.Status
+}
+
+// scheduleReceipt is schedule's result for a new schedule, or for the earlier
+// schedule an idempotency_key replay returns (replay=true; status and
+// child_job_id are current).
+func scheduleReceipt(stored *Schedule, targetStatus string, replay bool) (*mcp.CallToolResult, error) {
+	targetID := stored.TargetJobID
 	preview, trunc := headCut(stored.Prompt, promptPreviewMaxChars)
 	resp := map[string]any{
 		"schedule_id":    stored.ID,
@@ -386,6 +444,10 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		"resume":         stored.Resume,
 		"steerable":      stored.Steerable,
 		"title":          stored.Title,
+	}
+	if stored.IdempotencyKey != "" {
+		resp["idempotency_key"] = stored.IdempotencyKey
+		resp["idempotent_replay"] = replay
 	}
 	if trunc {
 		resp["truncated"] = true
