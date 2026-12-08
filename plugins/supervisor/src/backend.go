@@ -278,7 +278,7 @@ func startBackendJob(spec jobSpec, alias string, b agentBackend) (*Job, error) {
 	if f := strings.TrimSpace(spec.Fallback); f != "" && f != "none" {
 		return nil, fmt.Errorf("machine %q is a %s backend: model fallback is not available", alias, b.Kind())
 	}
-	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID); err != nil {
+	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID, spec.Caller); err != nil {
 		return nil, err
 	}
 	opts, err := spawnOptions(spec.Options, b, alias)
@@ -366,6 +366,9 @@ func startBackendJob(spec jobSpec, alias string, b agentBackend) (*Job, error) {
 		ParentAgentID:      spec.ParentAgentID,
 		NotifyOnCompletion: spec.NotifyOnCompletion,
 		ParentToolCallID:   spec.ParentToolCallID,
+		CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID),
+		IdempotencyKey:     spec.IdempotencyKey,
+		IdempotencyScope:   spec.IdempotencyScope,
 		SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
 		MetadataVersion:    metadataVersion,
 		Model:              bspec.Model,
@@ -696,7 +699,7 @@ func steerBackendJob(j *Job, mode, text string) (map[string]any, error) {
 		j.EndTime = time.Time{}
 		j.ExitCode = 0
 		j.backendDelivered = false
-		j.completionNotified = false
+		j.resetCompletionNotificationLocked()
 		if !j.Deadline.IsZero() && !j.Deadline.After(time.Now()) {
 			j.Deadline = time.Time{}
 		}

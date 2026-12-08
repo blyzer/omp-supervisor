@@ -140,6 +140,28 @@ The session stores only job IDs, wave names, and event cursors, so resuming a se
 - **Continuing finished jobs:** Sending `steer` or `message` to a finished `omp` job (`done`, `error`, or `canceled`) launches a new job that resumes the original session (`-r`), inheriting machine, `cwd`, model selector, effort, tool limits, and `maxTime`. Sending to an older link in a continuation chain walks forward to the newest link.
 - **Deadlines and `extend`:** Remote `omp` jobs and agent backend jobs default to `maxTime: "6h"` (local `omp` jobs without `max_time` have no limit). Valid durations run from `1s` to `24h`. Use `extend` with `to` and either `maxTime` (new total limit from start, such as `8h`) or `add` (added to the current deadline, such as `2h`). When a deadline expires, the Supervisor aborts the job with status `error`, exit code `124`, and `termination_reason` set to `timed_out`.
 
+### Idempotent launches and completion callbacks
+
+These two `run` options are for programs that launch jobs on their own schedule and must survive their own restarts, such as workflow engines.
+
+- **`idempotency_key` on `run` and `schedule`:** Pass a key of up to 256 bytes that is unique per launch or follow-up. Repeating the call with the same key and the same arguments returns what the first call created (`idempotent_replay: true`) instead of creating another. The same key with different arguments is refused.
+  - **What a replay returns:** `run` returns the job. `schedule` returns the schedule with its current `status` and, once it fired, `child_job_id`.
+  - **Compared arguments for `run`:** machine, prompt, model, thinking, cwd, session, tools, limits, options and the notification fields.
+  - **Compared arguments for `schedule`:** target `job_id`, prompt, model, thinking, cwd, limits, `resume`, `steerable` and the notification fields.
+  - Linkage (`parent_*`, `root_session_id`, `secondary_parents`) and `source` are never compared, so a client that restarted can retry with new linkage.
+  - **Scope and storage:** keys are scoped to the caller token from `policy.json` and to the tool, so `run` and `schedule` keys never collide. All anonymous callers share one scope, so prefix keys with your own identity. Reservations are fsynced under `<SUPERVISOR_DATA_DIR>/idempotency` before the call takes effect and survive restarts. `jobs` shows each job's key.
+  - **Interrupted calls:** if the hub stops mid-call and the job or schedule was never recorded, the key turns `indeterminate` and the call fails rather than risk a duplicate. Inspect `jobs`, then use a new key. A call that failed with an error releases its key.
+  - A second call with the same key while the first is still in progress fails with "still in progress". Repeat it shortly.
+  - The `remote` tool passes the key as `idempotencyKey` on `spawn` and `schedule`.
+- **`notify_on_completion` with `parent_agent_id`:** sends one callback when the job reaches `done`, `error`, or `canceled`. The target is one of:
+  - a `grok-*` peer from `SUPERVISOR_COMPLETION_WEBHOOKS`
+  - any other webhook id from `SUPERVISOR_CALLBACK_WEBHOOKS` (same `id`/`name`/`url`/`key` objects; ids are lowercase letters and digits joined by hyphens and must not start with `grok-`)
+  - the exact `agt_` id or session id of a live registered agent. The callback is an `aside` prompt, or a `follow_up` for older bridges. The launching caller needs the `prompt` op. Names and id prefixes never match.
+- **Callback delivery:** webhooks receive the `job.terminal` JSON payload with `Authorization: Bearer <key>`, an `event_id` (`<job_id>:completion`), and `delivery_attempt`.
+  - The callback state lives in the job record. Failed deliveries retry with the cron outbox backoff (`30s`, `2m`, `10m`, `30m`, `1h`; 6 attempts) and continue after a hub restart. `status` and `jobs` show the job, and the job file holds `completion_notify`.
+  - Delivery is at least once, so deduplicate on `event_id` or the job id.
+  - Jobs that were running when the hub stopped are notified once they are reconciled. Jobs that had already finished before this version are not re-notified.
+
 ### Waves and linked parents
 
 - **Waves:** Pass the same `wave` name on back-to-back `spawn` calls to group them. Results stay held until the last member of the wave settles, then arrive together in spawn order: as one follow-up, or, when jobs run as `ctx.startAgent` subagents or `ctx.startAsyncJob` jobs, as back-to-back job results (`wait` on a member blocks until the wave is released). Failed members deliver their errors with the rest; a cancelled member releases the wave. Spawning again with the same name after release starts a new wave.
@@ -482,6 +504,7 @@ Use `remote` op `schedule` (MCP tool `schedule`) to queue a prompt that starts a
 - `machine`, `cwd`, and `model` default to the target job's values (`thinking` inherits when `model` is inherited). `resume` defaults to `true` so the follow-up continues the target's `omp` session (`-r`).
 - If the target job is already finished, the follow-up starts immediately.
 - Cancel a pending schedule with `remote` op `cancel` and `scheduleId: "sch_..."`.
+- Pass `idempotency_key` (`idempotencyKey` in `remote`) to make retries safe: repeating the call returns the existing schedule instead of queueing a second follow-up (see [Idempotent launches and completion callbacks](#idempotent-launches-and-completion-callbacks)).
 
 ### Recurring jobs with `cron`
 
@@ -612,7 +635,8 @@ Registrations persist under `<SUPERVISOR_DATA_DIR>/agents/`. Without a heartbeat
 | `SUPERVISOR_CAPTURE_ARCHIVE_RETENTION_DAYS` | `30` | Server | Days (`1..365`) to retain archived captures before cleanup. |
 | `SUPERVISOR_CAPTURE_FORBIDDEN` | Unset | Server | Path subtree blocked from capture archiving. |
 | `SUPERVISOR_PUBLIC_BASE_URL` | Unset | Server | Public base URL for webhook answer callbacks. |
-| `SUPERVISOR_COMPLETION_WEBHOOKS` | Unset | Server | JSON array of explicit opt-in webhook peer definitions. |
+| `SUPERVISOR_COMPLETION_WEBHOOKS` | Unset | Server | JSON array of explicit opt-in Grok webhook peer definitions (`grok-*` ids). |
+| `SUPERVISOR_CALLBACK_WEBHOOKS` | Unset | Server | JSON array of completion callback webhooks with non-`grok-*` ids, the same `id`/`name`/`url`/`key` shape. Targets for `notify_on_completion`. |
 | `SUPERVISOR_URL` | Connection file, then local hub | Client | Hub base URL. |
 | `SUPERVISOR_TOKEN` | Connection file, then local token | Client | Hub enrollment token. |
 | `SUPERVISOR_CALLER_TOKEN` | Connection file `caller_token` | Client | Secret token sent in `X-Supervisor-Caller-Token` for `policy.json`. |

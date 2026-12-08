@@ -1360,6 +1360,7 @@ function createRemoteTool(pi, tracker, identity) {
         options: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "spawn on an agent backend machine (machines shows its kind): devin options such as repos, playbook_id, knowledge_ids, secret_ids, secret_env, max_acu_limit, platform; factory options environment, computer, session, keep, approval_policy (read-only, escalate, deny, approve), autonomy, reasoning_effort; acp, grok-agent and codex-app-server (self-hosted agent servers, configured in machines.json) take only cwd here, and model plus thinking (effort) through the usual params; cloud kinds such as cursor, grok-cloud, jules, copilot, openhands, ona, warp, amp, codegen and kimi-agents take repo or repos, branch or ref and the vendor keys that machines lists for them. Unknown keys are refused; the Supervisor's access policy may narrow the allowed keys" })),
         tools: Type.Optional(Type.Array(Type.String(), { description: "spawn: omp tool names the job may use (omp --tools); the access policy may cap it further" })),
         maxCost: str("spawn: USD budget for the job (omp --max-cost); omp hosts only"),
+        idempotencyKey: str("spawn/schedule: key unique to this launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another"),
         inventory: str("machines with machine set to an agent backend: list one inventory (devin: sessions, playbooks, knowledge, secrets, snapshots, platform; factory: sessions, computers, environments; acp, grok-agent, codex-app-server: sessions, models, live); without it, the backend's modes and inventory kinds"),
         wave: str("spawn: wave name; jobs spawned back to back with the same wave deliver their results together as one follow-up once the last settles"),
         parents: Type.Optional(Type.Array(Type.String(), { description: "spawn/link: root session ids to link into this job so they also receive its result and may steer/cancel; link adds them to an existing job (owner ack identity proves the caller)" })),
@@ -1424,7 +1425,7 @@ function createRemoteTool(pi, tracker, identity) {
                     ["prompt", task], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["title", name],
                     ["machine", params.machine], ["cwd", params.cwd], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["session_id", params.sessionId],
                     ["parent_session_id", parentSessionId], ["root_session_id", parentSessionId], ["parent_agent_id", ctx.agent?.id || "Main"], ["parent_tool_call_id", toolCallId],
-                    ["tools", params.tools], ["max_cost", params.maxCost], ["caller_model_policy", ompCallerModelPolicy(ctx)],
+                    ["tools", params.tools], ["max_cost", params.maxCost], ["idempotency_key", params.idempotencyKey], ["caller_model_policy", ompCallerModelPolicy(ctx)],
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options],
                 ]);
                 const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: 60000 });
@@ -1442,7 +1443,8 @@ function createRemoteTool(pi, tracker, identity) {
                     : job.tracking === "hook" || job.tracking === "job"
                         ? (ctx.hasUI ? "Its result arrives as a message on its own: end your turn once nothing else is left." : "Its result arrives as a message; once nothing else is left, call `wait` instead of polling.")
                         : "Its result arrives as a follow-up message when the job ends: end your turn once nothing else is left; do not poll status/result.";
-                const summary = `Spawned ${name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${model ? `, model ${model}` : ""}).`;
+                const verb = receipt.idempotent_replay === true ? `Reused the earlier spawn for idempotency key ${params.idempotencyKey}:` : "Spawned";
+                const summary = `${verb} ${name} as ${jobId}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${model ? `, model ${model}` : ""}).`;
                 return { content: [{ type: "text", text: `${summary}\n${next}` }], details: { op, jobId, name, machine, status: receipt.status, model, agentId: job.agentId, payload: receipt } };
             }
             if (op === "list") {
@@ -1493,7 +1495,7 @@ function createRemoteTool(pi, tracker, identity) {
             if (op === "schedule") {
                 const queued = params.message?.trim();
                 if (!queued) return fail("schedule requires the queued prompt in message.", { op, jobId });
-                return call("schedule", pick([["job_id", jobId], ["prompt", queued], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["cwd", params.cwd], ["caller_model_policy", ompCallerModelPolicy(ctx)], ...callerProof]), params, signal, jobId);
+                return call("schedule", pick([["job_id", jobId], ["prompt", queued], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["cwd", params.cwd], ["caller_model_policy", ompCallerModelPolicy(ctx)], ...callerProof, ["idempotency_key", params.idempotencyKey]]), params, signal, jobId);
             }
             if (op === "events") return call("events", pick([["job_id", jobId], ["after", params.after], ["limit", params.limit], ...callerProof]), params, signal, jobId);
             return call(op, pick([["job_id", jobId], ...callerProof]), params, signal, jobId);

@@ -129,6 +129,11 @@ type Job struct {
 	NotifyOnCompletion bool   `json:"notify_on_completion,omitempty"`
 	ParentToolCallID   string `json:"parent_tool_call_id,omitempty"`
 
+	CompletionNotify *completionNotification `json:"completion_notify,omitempty"`
+
+	IdempotencyKey   string `json:"idempotency_key,omitempty"`
+	IdempotencyScope string `json:"idempotency_scope,omitempty"`
+
 	SecondaryParents []JobParent `json:"secondary_parents,omitempty"`
 	MetadataVersion  int         `json:"metadata_version,omitempty"`
 	Model            string      `json:"model"`
@@ -217,11 +222,10 @@ type Job struct {
 	deadlineMessage string `json:"-"`
 	recovered       bool   `json:"-"`
 
-	turnObserved        bool      `json:"-"`
-	turnBusy            bool      `json:"-"`
-	turnBusySince       time.Time `json:"-"`
-	lastTurnEndedAt     time.Time `json:"-"`
-	completionNotified  bool
+	turnObserved        bool       `json:"-"`
+	turnBusy            bool       `json:"-"`
+	turnBusySince       time.Time  `json:"-"`
+	lastTurnEndedAt     time.Time  `json:"-"`
 	backendMu           sync.Mutex `json:"-"`
 	backendDelivered    bool       `json:"-"`
 	needsMetadataReplay bool       `json:"-"`
@@ -445,6 +449,7 @@ func (s *JobStore) loadAll() {
 		}
 		j.ackDurable = j.CaptureAcknowledged && j.CaptureAck != nil
 		j.recovered = true
+		j.migrateCompletionNotification()
 		s.reconcileRecovered(&j)
 		s.jobs[j.ID] = &j
 
@@ -1178,8 +1183,9 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("parent_session_id", mcp.Description("Owning parent session identity (linkage only)")),
 		mcp.WithString("root_session_id", mcp.Description("Root session identity (linkage only)")),
 		mcp.WithString("parent_agent_id", mcp.Description("Parent agent identity (linkage only)")),
-		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one completion webhook to the exact configured grok-* parent_agent_id (default: false)")),
+		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion callback to parent_agent_id (default: false): a configured webhook id (grok-* from SUPERVISOR_COMPLETION_WEBHOOKS, any other from SUPERVISOR_CALLBACK_WEBHOOKS), or the exact id of a live registered agent (an aside prompt; needs the prompt op). Retried with backoff across Supervisor restarts; at least once, so deduplicate on the job id.")),
 		mcp.WithString("parent_tool_call_id", mcp.Description("Spawning parent tool call identity (linkage only)")),
+		mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per launch. Repeating run with the same key and the same launch arguments returns the job it launched (idempotent_replay: true) instead of launching again; the same key with different arguments is refused. Keys are scoped to the caller token and survive Supervisor restarts. Linkage fields (parent_*, root_session_id, secondary_parents) and source are not compared.")),
 		mcp.WithArray("secondary_parents", mcp.Description("Additional sessions allowed to observe this job and collect its result. Each entry is a root session id or {root_session_id, session_id|parent_agent_id}. The owning parent's own root_session_id is ignored. Observation only: only the owning parent_* identity may steer, cancel, or ack_capture.")),
 		mcp.WithArray("parents", mcp.Description("Alias for secondary_parents")),
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
@@ -1300,7 +1306,8 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithBoolean("steerable", mcp.Description("Start the follow-up job in RPC mode so it can be steered (default: false)")),
 		mcp.WithBoolean("resume", mcp.Description("Resume the target job's OMP session so the follow-up keeps its context (default: true)")),
 		mcp.WithString("parent_agent_id", mcp.Description("Originating agent for this follow-up (linkage only; not inherited from the target job)")),
-		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one completion webhook to an exact configured grok-* parent_agent_id (default: false; not inherited)")),
+		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion callback for the follow-up job to parent_agent_id, the same targets as run (default: false; not inherited)")),
+		mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per follow-up. Repeating schedule with the same key and arguments returns the schedule it created (idempotent_replay: true) instead of queueing another; the same key with different arguments is refused. Scoped to the caller token, separate from run keys, and survives Supervisor restarts.")),
 		fallbackOption,
 		callerModelPolicyOption,
 	)
@@ -1408,6 +1415,8 @@ type jobSpec struct {
 	ParentAgentID      string
 	NotifyOnCompletion bool
 	ParentToolCallID   string
+	IdempotencyKey     string
+	IdempotencyScope   string
 	Yolo               bool
 	Continue           bool
 	Steerable          bool
@@ -1433,7 +1442,7 @@ func startJob(spec jobSpec) (*Job, error) {
 	if spec.Prompt == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
-	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID); err != nil {
+	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID, spec.Caller); err != nil {
 		return nil, err
 	}
 	if err := validateLaunchLimits(spec.Tools, spec.MaxCost); err != nil {
@@ -1634,6 +1643,9 @@ func startJob(spec jobSpec) (*Job, error) {
 		ParentAgentID:      spec.ParentAgentID,
 		NotifyOnCompletion: spec.NotifyOnCompletion,
 		ParentToolCallID:   spec.ParentToolCallID,
+		CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID),
+		IdempotencyKey:     spec.IdempotencyKey,
+		IdempotencyScope:   spec.IdempotencyScope,
 		SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
 		MetadataVersion:    metadataVersion,
 		Model:              rawModel,
@@ -1881,6 +1893,30 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	idempotencyKey, err := idempotencyKeyArg(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	caller := callerFrom(ctx)
+	idempotencyScopeID := ""
+	if idempotencyKey != "" {
+		if globalIdempotency == nil {
+			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil
+		}
+		idempotencyScopeID = idempotencyScope(caller)
+		jobID, fresh, err := globalIdempotency.begin(idempotencyRun, idempotencyScopeID, idempotencyKey, runFingerprint(args))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if !fresh {
+			job := globalStore.get(jobID)
+			if job == nil {
+				return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q launched job %s, which is no longer retained", idempotencyKey, jobID)), nil
+			}
+			return runReceipt(job, true)
+		}
+	}
+
 	job, err := startJob(jobSpec{
 		Prompt:             prompt,
 		Source:             source,
@@ -1896,6 +1932,8 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		ParentAgentID:      getStringArg(args, "parent_agent_id", ""),
 		NotifyOnCompletion: getBoolArg(args, "notify_on_completion", false),
 		ParentToolCallID:   getStringArg(args, "parent_tool_call_id", ""),
+		IdempotencyKey:     idempotencyKey,
+		IdempotencyScope:   idempotencyScopeID,
 		Yolo:               getBoolArg(args, "yolo", false),
 		Continue:           getBoolArg(args, "continue", false),
 		Steerable:          getBoolArg(args, "steerable", false),
@@ -1904,13 +1942,24 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		SecondaryParents:   secondary,
 		Tools:              tools,
 		MaxCost:            maxCost,
-		Caller:             callerFrom(ctx),
+		Caller:             caller,
 		CallerModels:       callerModels,
 	})
 	if err != nil {
+		if idempotencyKey != "" {
+			globalIdempotency.abort(idempotencyRun, idempotencyScopeID, idempotencyKey)
+		}
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	if idempotencyKey != "" {
+		globalIdempotency.finish(idempotencyRun, idempotencyScopeID, idempotencyKey, job.ID)
+	}
+	return runReceipt(job, false)
+}
 
+// runReceipt is run's result for a new launch, or for the earlier launch an
+// idempotency_key replay returns (replay=true; status is the job's current one).
+func runReceipt(job *Job, replay bool) (*mcp.CallToolResult, error) {
 	job.mu.RLock()
 	respData := map[string]any{
 		"job_id":    job.ID,
@@ -1919,6 +1968,10 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		"log_path":  job.LogPath,
 		"status":    job.Status,
 		"steerable": job.Steerable,
+	}
+	if job.IdempotencyKey != "" {
+		respData["idempotency_key"] = job.IdempotencyKey
+		respData["idempotent_replay"] = replay
 	}
 	job.addExecutionMetadataLocked(respData)
 	job.mu.RUnlock()
@@ -2313,6 +2366,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize schedule store: %v", err)
 	}
+	globalIdempotency, err = newIdempotencyStore(baseDir, supervisorIdempotencyLookup)
+	if err != nil {
+		log.Fatalf("Failed to initialize idempotency store: %v", err)
+	}
 	globalSchedules.reconcile()
 	globalStore.resumeBackendJobs()
 	globalCrons, err = newCronStore(baseDir)
@@ -2332,6 +2389,7 @@ func main() {
 	globalAgents.startReaper(15 * time.Second)
 
 	globalCrons.startTicker()
+	startCompletionOutbox()
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")
 	} else if globalAgents.auth.tokenPath != "" {
