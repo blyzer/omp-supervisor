@@ -1147,6 +1147,7 @@ func promptSourceArg(args map[string]any) (*PromptSource, error) {
 }
 
 func registerTools(s *server.MCPServer) {
+	s.AddTool(mcp.NewTool("capabilities", mcp.WithDescription("Read hub feature availability for this caller. Use machines for target capabilities.")), handleCapabilities)
 	fallbackOption := mcp.WithString("fallback",
 		mcp.Description("Which models may run when the requested one fails. none: only the requested model; the child's fallback chains are off and a concrete-model job stops with termination_reason model_guard if another model answers. chain: the destination's configured fallback chains. A comma-separated list of provider/model selectors: only these, in order, after the requested model or the role's resolved model; for a role the list installs as that role's own chain and the model guard stays off because only the destination knows the role's concrete model. Default: none for a concrete model, chain for a role or the default model."),
 	)

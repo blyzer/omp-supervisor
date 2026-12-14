@@ -141,6 +141,20 @@ The session stores only job IDs, wave names, and event cursors, so resuming a se
 - **Continuing finished jobs:** Sending `steer` or `message` to a finished `omp` job (`done`, `error`, or `canceled`) launches a new job that resumes the original session (`-r`), inheriting machine, `cwd`, model selector, effort, tool limits, and `maxTime`. Sending to an older link in a continuation chain walks forward to the newest link.
 - **Deadlines and `extend`:** Remote `omp` jobs and agent backend jobs default to `maxTime: "6h"` (local `omp` jobs without `max_time` have no limit). Valid durations run from `1s` to `24h`. Use `extend` with `to` and either `maxTime` (new total limit from start, such as `8h`) or `add` (added to the current deadline, such as `2h`). When a deadline expires, the Supervisor aborts the job with status `error`, exit code `124`, and `termination_reason` set to `timed_out`.
 
+### Discovering hub features
+
+Call the MCP tool `capabilities` with `{}` before requesting a retryable launch.
+Allowlisted callers need the `capabilities` operation in their policy.
+For `protocolVersion: 1`, check `operations.run` or `operations.schedule`.
+Require `allowed`, `ready` and `idempotency_key` to all be true for that operation.
+If discovery is denied, missing or an unknown version, treat safe retries as unconfirmed.
+Use `machines` separately for target features. Launches still enforce machine and model policy.
+
+`completion.notify_on_completion` indicates support for completion requests.
+`completion.callback_webhooks_configured` means the hub parsed at least one
+`SUPERVISOR_CALLBACK_WEBHOOKS` entry. The launch validates the specific target.
+Discovery never contacts a receiver or lists target IDs, endpoints or credentials.
+
 ### Idempotent launches and completion callbacks
 
 These two `run` options are for programs that launch jobs on their own schedule and must survive their own restarts, such as workflow engines.
