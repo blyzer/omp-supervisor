@@ -26,9 +26,19 @@ func handleCapabilities(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallTo
 			"idempotency_key": ready && globalIdempotency != nil,
 		}
 	}
+	for _, op := range []string{"status", "result", "cancel", "events", "jobs", "extend"} {
+		operations[op] = map[string]bool{"allowed": rule.allowsOp(op, nil), "ready": globalStore != nil}
+	}
+	actions := map[string]bool{}
+	for _, action := range cronActions {
+		actions[action] = rule.allowsOp("cron", map[string]any{"action": action})
+	}
+	operations["cron"] = map[string]any{"ready": globalCrons != nil, "actions": actions}
 	targets, err := loadCallbackWebhookTargets()
 	return jsonToolResult(map[string]any{
 		"protocolVersion": 1,
+		"implementation":  map[string]string{"name": "omp-supervisor", "distribution": "blyzer", "version": "0.7.2"},
+		"launch_options":  map[string]string{"max_cost": "omp hosts only", "max_time": "target dependent"},
 		"operations":      operations,
 		"completion": map[string]bool{
 			"notify_on_completion":         true,

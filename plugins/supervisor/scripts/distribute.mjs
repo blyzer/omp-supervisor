@@ -1,24 +1,29 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { build } from "esbuild";
 
 const check = process.argv.includes("--check");
-const artifacts = [
-    ["supervisor-agent.js", "extensions/supervisor-agent.js"],
-    ["supervisor-agent.js", "src/client/supervisor-agent.extension.js"],
-    ["omp-supervisor-agent.mjs", "src/client/omp-supervisor-agent.mjs"],
-    ["omp-rpc-host.mjs", "src/client/omp-rpc-host.mjs"],
-];
+const clients = {
+    "supervisor-agent.ts": ["extensions/supervisor-agent.js", "src/client/supervisor-agent.extension.js"],
+    "omp-supervisor-agent.mts": ["src/client/omp-supervisor-agent.mjs"],
+    "omp-rpc-host.mts": ["src/client/omp-rpc-host.mjs"],
+};
 
-for (const [name, target] of artifacts) {
-    const source = readFileSync("dist-client/" + name, "utf8");
-    const message = "// Generated from plugins/supervisor/client by npm run build:client.\n";
-    const offset = source.startsWith("#!") ? source.indexOf("\n") + 1 : 0;
-    const output = source.slice(0, offset) + message + source.slice(offset);
-    if (check) {
-        if (!existsSync(target) || readFileSync(target, "utf8").replaceAll("\r\n", "\n") !== output) {
+// Compile every entry in memory before touching any distributed files.
+const outputs = await Promise.all(Object.entries(clients).map(async ([entry, targets]) => {
+    const { outputFiles } = await build({
+        entryPoints: ["client/" + entry], bundle: true, platform: "node",
+        target: "node18", format: "esm", write: false, charset: "utf8",
+        banner: { js: "// Generated from plugins/supervisor/client by npm run build:client." },
+    });
+    return { targets, output: outputFiles[0].text };
+}));
+for (const { targets, output } of outputs) {
+    for (const target of targets) {
+        if (!check) {
+            writeFileSync(target, output, { mode: output.startsWith("#!") ? 0o755 : 0o644 });
+        } else if (!existsSync(target) || readFileSync(target, "utf8").replaceAll("\r\n", "\n") !== output) {
             console.error(target + " is stale. Run npm run build:client.");
             process.exitCode = 1;
         }
-    } else {
-        writeFileSync(target, output, { mode: offset ? 0o755 : 0o644 });
     }
 }

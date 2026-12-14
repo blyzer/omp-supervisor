@@ -1,11 +1,11 @@
-interface AgentSource {
+export interface AgentSource {
     kind: "agent";
     from: string;
     route?: string;
     name?: string;
     title?: string;
 }
-interface HubResponse {
+export interface HubResponse {
     error?: string;
     code?: string;
     agent_id?: string;
@@ -13,15 +13,15 @@ interface HubResponse {
     heartbeat_interval_seconds?: number;
     deliveries?: Array<{ id: string; text: string; mode?: string; source?: AgentSource }>;
 }
-type HubError = Error & { status?: number; code?: string; retryAfterMs?: number };
-interface FeedMethods {
+export type HubError = Error & { status?: number; code?: string; retryAfterMs?: number };
+export interface FeedMethods {
     pump(signal?: AbortSignal): Promise<void>;
     drained(): boolean;
     readTranscript(fromByte: number): Promise<{ text: string; newSize: number; reset?: boolean; error?: string }>;
     view(): string[];
 }
 
-interface LaunchRequest {
+export interface LaunchRequest {
     cwd?: string;
     model?: string;
     thinking?: string;
@@ -36,8 +36,10 @@ interface LaunchRequest {
 }
 
 // Only the OMP hooks this standalone extension needs at registration time.
-interface SupervisorHost {
-    getAllTools?(): Array<{ name: string }>;
+export interface SupervisorHost {
+    pi?: { settings?: { getGlobalSettings?(): { supervisor?: { features?: Record<string, string> } } } };
+    getAllTools?(): CatalogTool[];
+    getActiveTools?(): string[];
     getSessionName?(): string;
     on(event: string, handler: (event: any, context: any) => unknown): void;
     registerTool(tool: { name: string }): void;
@@ -49,4 +51,10 @@ interface SupervisorHost {
     sendMessage(message: object, options?: object): void;
     sendUserMessage(text: string, options?: object): unknown;
     logger?: { warn?(message: string, ...args: unknown[]): void };
+}
+
+export interface CatalogTool {
+    name: string;
+    sourceInfo?: { source: string };
+    parameters?: { properties?: Record<string, {enum?: unknown[]}> };
 }

@@ -1,6 +1,10 @@
+import type { AgentSource, FeedMethods, HubError, HubResponse, SupervisorHost, CatalogTool } from "./contracts.js";
+import { selectTool, type Feature } from "./ownership.js";
+import { confirmsRetry } from "./discovery.js";
+import { binarySource, version as SUPERVISOR_PLUGIN_VERSION } from "./distribution.js";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,8 +73,6 @@ function agentPromptSource(source) {
     return out;
 }
 
-const SUPERVISOR_PLUGIN_VERSION = "0.7.2";
-const SUPERVISOR_RELEASE_REPO = "Xytronix/omp-supervisor";
 const DEFAULT_HUB_URL = "";
 const SUPERVISOR_PORT = Number.isSafeInteger(Number(process.env.SUPERVISOR_PORT)) && Number(process.env.SUPERVISOR_PORT) > 0 ? Number(process.env.SUPERVISOR_PORT) : 18200;
 const homeDir = () => os.homedir();
@@ -308,10 +310,6 @@ function supervisorAssetName() {
     return `supervisor-${osName}-${archName}${process.platform === "win32" ? ".exe" : ""}`;
 }
 
-function cachedBinaryName() {
-    return `supervisor-${SUPERVISOR_PLUGIN_VERSION}${process.platform === "win32" ? ".exe" : ""}`;
-}
-
 async function supervisorHealthy(url = localUrl()) {
     try {
         const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(1500) });
@@ -341,10 +339,8 @@ async function ensureSupervisorBinary() {
     const asset = supervisorAssetName();
     if (!asset) return "";
     const dir = supervisorBinDir();
-    const name = cachedBinaryName();
-    const target = path.join(dir, name);
-    if (existsSync(target)) return target;
-    const base = `https://github.com/${SUPERVISOR_RELEASE_REPO}/releases/download/v${SUPERVISOR_PLUGIN_VERSION}`;
+    const { target, base } = binarySource(process.env, asset, dir);
+    if (!base || existsSync(target)) return target;
     const sumsRes = await fetch(`${base}/SHA256SUMS`, { signal: AbortSignal.timeout(15000) });
     if (!sumsRes.ok) throw new Error(`SHA256SUMS download failed: ${sumsRes.status}`);
     const sums = await sumsRes.text();
@@ -360,11 +356,6 @@ async function ensureSupervisorBinary() {
         throw new Error(`checksum mismatch for ${asset}`);
     }
     renameSync(tmp, target);
-    for (const entry of readdirSync(dir)) {
-        if (entry.startsWith("supervisor-") && entry !== name && !entry.endsWith(".download")) {
-            try { unlinkSync(path.join(dir, entry)); } catch { }
-        }
-    }
     return target;
 }
 
@@ -467,6 +458,13 @@ function parseRecord(text) {
 }
 
 async function callSupervisorTool(endpoint: ReturnType<typeof resolveEndpoint>, name: string, args: Record<string, unknown>, { signal, timeoutMs = 30000 }: {signal?:AbortSignal;timeoutMs?:number} = {}) {
+    if ((name === "run" || name === "schedule") && args.idempotency_key !== undefined) {
+        const probe = await callSupervisorTool(endpoint, "capabilities", {}, { signal, timeoutMs: 5000 });
+        if (!probe.ok || !confirmsRetry(probe.text, name)) {
+            return { ok: false, error: "Launch withheld. This hub did not confirm idempotency for " + name +
+                ". Check capabilities permission and run the fork hub with SUPERVISOR_BINARY." };
+        }
+    }
     if (signal?.aborted) return { ok: false, error: "aborted" };
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -1106,7 +1104,7 @@ function createJobTracker(pi) {
     };
 
     const follow = job => {
-        if (!ctx || settled.has(job.jobId) || jobs.has(job.jobId)) return;
+        if (!ctx || settled.has(job.jobId) || jobs.has(job.jobId)) return undefined;
         known.set(job.jobId, job);
         jobs.set(job.jobId, job);
         const how = mode();
@@ -1129,7 +1127,7 @@ function createJobTracker(pi) {
                 job.tracking = "external";
                 joinWave(job);
                 ensureTimer();
-                return;
+                return undefined;
             } catch { }
         } else if (how === "agent") {
             job.tracking = "agent";
@@ -1146,10 +1144,11 @@ function createJobTracker(pi) {
                     joinWave(job);
                     ctx.startAsyncJob(`remote ${jobLabel(job)}`, runHookJob(job), options);
                 }
-                return;
+                return undefined;
             } catch { }
         }
         pollJob(job);
+        return undefined;
     };
 
     const find = ref => {
@@ -1297,15 +1296,15 @@ async function transcriptCommand(tracker, ref, ctx) {
     return undefined;
 }
 
-const REMOTE_DESCRIPTION = [
-    "Discover configured Supervisor hosts, spawn and steer jobs on them, reach registered agent sessions, and read saved conversations. Spawned jobs become tracked children of this session. Prefer `task` for local work; `remote` is for work that must run on another machine or outlive this process. OMP is the default; use a Grok webhook peer only when the user explicitly picks Grok.",
+const remoteDescription = (tracking: boolean) => [
+    "Discover configured Supervisor hosts, spawn and steer jobs on them, reach registered agent sessions, and read saved conversations. Prefer `task` for local work; `remote` is for work that must run on another machine or outlive this process. OMP is the default; use a Grok webhook peer only when the user explicitly picks Grok.",
     "",
     "Supervisor addresses jobs (`sub_` ids, launched by `spawn`: inspectable, steerable, cancellable, queueable) and registered agents (`agt_` ids from `list`: other people's enrolled sessions, show and prompt only, never launch/cancel/resume).",
     "",
     "Ops:",
     "- `machines`: configured launch targets; each row's `id` is the exact `spawn.machine` selector. `models`: optional `machine`, `query`, `limit`: that host's roles, fallback chains and model ids.",
     "- `spawn`: `message` is the task. Optional `name` (display only), `machine`, `cwd`, `model`, `thinking`, `fallback`, `maxTime` (default 6h), `sessionId` to resume. Returns the `sub_` job id. A concrete `model` runs only that model unless `fallback` says otherwise (`chain` = destination chains, or a comma-separated selector list); a job that switches to any other model is stopped with termination_reason model_guard.",
-    "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up.",
+    tracking ? "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up." : "Tracking disabled. Read status and result by job ID.",
     "- `status` / `result` / `events`: `to` is the exact `sub_` id; `events` takes `after` and `limit`. `cancel`: `to` kills a running job; `scheduleId` instead drops a queued follow-up.",
     "- `extend`: `to` + exactly one of `maxTime` (new total limit from job start, e.g. 6h) or `add` (added to the current deadline, e.g. 2h); raises or lowers a running job's time limit.",
     "- `steer` / `message`: `to` + `message` into a RUNNING job; `mode` steer (default) interrupts, aside lands without aborting, follow_up waits for the turn. `schedule`: `to` + `message` queue a prompt that starts once `to` is terminal.",
@@ -1315,11 +1314,11 @@ const REMOTE_DESCRIPTION = [
     "",
     "- Use the exact returned host alias and `sub_`/`agt_` ids; never assume `local` or that an agent id is a `spawn.machine`.",
     "- `steer`/`message` reach a RUNNING `sub_` job; `prompt` reaches an `agt_` agent. Mixing them fails.",
-    "- A spawn receipt is not completion; results auto-deliver. NEVER poll `status`/`result`: the spawn receipt says whether to end your turn or call `wait`.",
+    tracking ? "- A spawn receipt is not completion; results auto-deliver. NEVER poll `status`/`result`: the spawn receipt says whether to end your turn or call `wait`." : "",
     "- Steering a finished job fails: `status` first, or `schedule` a follow-up. Destination `cwd`/`model` resolve on the destination.",
 ].join("\n");
 
-function createRemoteTool(pi, tracker, identity) {
+function createRemoteTool(pi, tracker, identity, tracking: boolean) {
     const { Type } = pi.typebox;
     const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link"];
     const str = description => Type.Optional(Type.String({ description }));
@@ -1355,7 +1354,7 @@ function createRemoteTool(pi, tracker, identity) {
         maxCost: str("spawn: USD budget for the job (omp --max-cost); omp hosts only"),
         idempotencyKey: str("spawn/schedule: key unique to this launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another"),
         inventory: str("machines with machine set to an agent backend: list one inventory (devin: sessions, playbooks, knowledge, secrets, snapshots, platform; factory: sessions, computers, environments; acp, grok-agent, codex-app-server: sessions, models, live); without it, the backend's modes and inventory kinds"),
-        wave: str("spawn: wave name; jobs spawned back to back with the same wave deliver their results together as one follow-up once the last settles"),
+        ...(tracking ? { wave: str("spawn: jobs in a wave deliver their results together") } : {}),
         parents: Type.Optional(Type.Array(Type.String(), { description: "spawn/link: root session ids to link into this job so they also receive its result and may steer/cancel; link adds them to an existing job (owner ack identity proves the caller)" })),
         secondaryParents: Type.Optional(Type.Array(Type.String(), { description: "spawn: alias of parents; secondary_parents arg on the Supervisor run" })),
     });
@@ -1385,12 +1384,15 @@ function createRemoteTool(pi, tracker, identity) {
     return {
         name: "remote",
         label: "Remote",
-        description: REMOTE_DESCRIPTION,
+        description: remoteDescription(tracking),
         parameters,
         approval: "read",
         loadMode: "essential",
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
             const op = params.op;
+            if ((op === "spawn" || op === "schedule") && params.idempotencyKey !== undefined &&
+                (typeof params.idempotencyKey !== "string" || !params.idempotencyKey.trim()))
+                return fail("A supplied idempotency key cannot be empty.", { op });
             const pick = (pairs) => {
                 const args = {};
                 for (const [key, value] of pairs) if (value !== undefined && value !== "") args[key] = value;
@@ -1430,8 +1432,8 @@ function createRemoteTool(pi, tracker, identity) {
                 const model = receipt.model_resolved || receipt.model || params.model;
                 const thinking = receipt.thinking || params.thinking;
                 const wave = typeof params.wave === "string" ? params.wave.trim() : "";
-                const job = await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(wave ? { wave } : {}) }, ctx);
-                const next = job.tracking === "external" || job.tracking === "agent"
+                const job = tracking ? await tracker.adopt({ jobId, name, machine, model, thinking, startedAt: Date.now(), ...(wave ? { wave } : {}) }, ctx) : { tracking: "manual", agentId: undefined };
+                const next = !tracking ? "Tracking disabled. Read status and result using the job ID." : job.tracking === "external" || job.tracking === "agent"
                     ? `It runs as subagent ${job.agentId}: its result arrives on its own, so end your turn or call \`wait\` once nothing else is left.`
                     : job.tracking === "hook" || job.tracking === "job"
                         ? (ctx.hasUI ? "Its result arrives as a message on its own: end your turn once nothing else is left." : "Its result arrives as a message; once nothing else is left, call `wait` instead of polling.")
@@ -1902,7 +1904,7 @@ async function nativeJobsList(sessionId) {
         if (!Number.isSafeInteger(payload.next_offset) || payload.next_offset <= offset) break;
         offset = payload.next_offset;
     }
-    const head = `Remote jobs of this session (tracking: native omp remote tool; ${scanned} of ${total} hub jobs scanned, newest first):`;
+    const head = `Remote jobs of this session (tracking: plugin tracker off; ${scanned} of ${total} hub jobs scanned, newest first):`;
     if (rows.length === 0) return `${head}\nNone.`;
     return [head, ...rows.map(row => {
         const started = Date.parse(row.start_time || "");
@@ -2016,6 +2018,11 @@ async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cron
     } catch (error) {
         out.push(`mcp auth: unknown (${errorMessage(error)})`);
     }
+    const probe = await callSupervisorTool(endpoint, "capabilities", {}, { timeoutMs: 5000 });
+    const info = probe.ok ? parseRecord(probe.text) : undefined;
+    out.push(`hub distribution: ${info?.implementation?.distribution ?? "unknown"} ${info?.implementation?.version ?? ""}`);
+    for (const op of ["run","schedule"] as const)
+        out.push(`${op} idempotency: ${probe.ok && confirmsRetry(probe.text, op) ? "confirmed" : "unconfirmed"}`);
     out.push(`token: ${endpoint.token ? `configured from ${endpoint.tokenSource}` : "missing"}`);
     if (endpoint.mode === "hub-local") {
         const state = readServiceState();
@@ -2044,42 +2051,53 @@ export default function supervisorAgent(pi: SupervisorHost) {
     ompSupervisorMcpUrl = () => readOmpSupervisorMcpUrl(pi);
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
     const tracker = createJobTracker(pi);
-    // Older hosts expose no catalog. Keep their eager registration behavior.
-    let cronOwner = "not registered yet";
-    const registerCron = () => {
-        pi.registerTool(createCronTool(pi));
-        cronOwner = "registered by this plugin";
+    const feature = (key: Feature | "tracking") => {
+        const env = process.env["SUPERVISOR_FEATURE_" + key.toUpperCase()];
+        if (env) return env;
+        try {
+            return pi.pi?.settings?.getGlobalSettings?.()?.supervisor?.features?.[key] ?? "auto";
+        } catch { return "auto"; }
     };
-    if (typeof pi.getAllTools !== "function") registerCron();
+    const tracking = feature("tracking") === "auto";
+    let cronOwner = "not registered yet";
+    const chooseCron = (tools: CatalogTool[], active?: string[]) => {
+        const decision = selectTool("cron", feature("cron"), tools, active);
+        if (decision.register) pi.registerTool({ ...createCronTool(pi), name: decision.register });
+        cronOwner = decision.label;
+    };
+    if (!pi.getAllTools) chooseCron([]);
     let stopCurrent = async () => { };
     let onAgentEnd: (event:{messages:unknown[];willContinue?:boolean})=>void = () => { };
     let onTurn: (busy:boolean)=>void = () => { };
     let selfIdentity = () => ({ agentId: "", sessionId: "" });
     let generation = 0;
     let remoteOwner = "not registered yet";
+    let ownsRemote = false;
+    let selected = false;
     const ensureSessionTools = () => {
-        if (remoteOwner === "plugin" || remoteOwner === "native") return;
-        let tools;
+        if (selected) return;
+        let tools: CatalogTool[], active: string[] | undefined;
         try {
-            tools = pi.getAllTools();
+            tools = pi.getAllTools?.() ?? [];
+            active = pi.getActiveTools?.();
         } catch {
+            remoteOwner = "tool catalog unavailable";
             return;
         }
-        if (cronOwner === "not registered yet") {
-            if (tools.some(tool => tool?.name === "cron")) cronOwner = "provided by host or another extension";
-            else registerCron();
+        if (pi.getAllTools) chooseCron(tools, active);
+        const decision = selectTool("remote", feature("remote"), tools, active);
+        if (decision.register) {
+            const tool = createRemoteTool(pi, tracker, () => selfIdentity(), tracking);
+            pi.registerTool({ ...tool, name: decision.register });
+            ownsRemote = true;
         }
-        if (tools.some(tool => tool?.name === "remote")) {
-            remoteOwner = "native";
-            return;
-        }
-        pi.registerTool(createRemoteTool(pi, tracker, () => selfIdentity()));
-        remoteOwner = "plugin";
+        remoteOwner = decision.label;
+        selected = true;
     };
-    const pluginTracks = () => remoteOwner === "plugin";
-    const trackingLabel = () => remoteOwner === "native"
-        ? "native omp tracker (plugin tracker off)"
-        : `${tracker.mechanism()}, ${tracker.count()} tracked`;
+    const pluginTracks = () => ownsRemote && tracking;
+    const trackingLabel = () => pluginTracks()
+        ? `${tracker.mechanism()}, ${tracker.count()} tracked`
+        : "plugin tracker off";
     pi.registerCommand("supervisor", {
         description: "Supervisor plugin: status | jobs | transcript <job> | cron add|list|show|history|pause|resume|run|rm | hub [listenHost] | target add|list|remove",
         getArgumentCompletions: prefix => ["status", "jobs", "transcript", "cron add", "cron list", "cron show", "cron history", "cron pause", "cron resume", "cron run", "cron rm", "hub", "target add", "target list", "target remove"].filter(item => item.startsWith(prefix.trim())).map(value => ({ value, label: value })),
@@ -2088,7 +2106,7 @@ export default function supervisorAgent(pi: SupervisorHost) {
             const sub = tokens[0] || "status";
             let text;
             try {
-                if (sub === "status") text = await statusCommand(tracker, () => selfIdentity(), () => remoteOwner === "native" ? "native remote tool (this omp ships its own)" : remoteOwner === "plugin" ? "registered by this plugin" : remoteOwner, trackingLabel, cronOwner);
+                if (sub === "status") text = await statusCommand(tracker, () => selfIdentity(), () => remoteOwner, trackingLabel, cronOwner);
                 else if (sub === "jobs") text = pluginTracks() ? tracker.list() : await nativeJobsList(ctx.sessionManager?.getSessionId?.() || "");
                 else if (sub === "transcript") text = await transcriptCommand(tracker, tokens[1], ctx);
                 else if (sub === "cron") text = await cronCommand(String(args || "").trim().replace(/^cron\b/, ""), ctx);
@@ -2117,7 +2135,7 @@ export default function supervisorAgent(pi: SupervisorHost) {
         const toolName = String(event?.toolName || "");
         const input = event?.input;
         if (!input || typeof input !== "object")
-            return;
+            return undefined;
         const { agentId, sessionId: registeredSession } = selfIdentity();
         const sessionId = registeredSession || ctx?.sessionManager?.getSessionId?.() || "";
         if (GATEWAY_CODE_TOOL.test(toolName)) {
@@ -2125,15 +2143,16 @@ export default function supervisorAgent(pi: SupervisorHost) {
             return code === undefined || code === input.code ? undefined : { input: { ...input, code } };
         }
         if (!SUPERVISOR_DELIVERY_TOOL.test(toolName))
-            return;
+            return undefined;
         const target = deliveryTarget(input);
         if (!target)
-            return;
+            return undefined;
         if ((agentId && target === agentId) || (sessionId && target === sessionId)) {
             return { block: true, reason: `Refused: ${target} is this session's own Supervisor registration; a session cannot prompt itself. Pick a different agent from agents.` };
         }
         if (sessionId && input.sender_session_id !== sessionId)
             return { input: { ...input, sender_session_id: sessionId } };
+        return undefined;
     });
     pi.on("session_shutdown", async () => { generation++; tracker.stop(); await stopCurrent(); });
     pi.on("session_start", async (_event, ctx) => {
@@ -2429,7 +2448,7 @@ export default function supervisorAgent(pi: SupervisorHost) {
             if (result.reply) {
                 void result.reply.then(outcome => {
                     if (outcome == null || stopped)
-                        return;
+                        return undefined;
                     remember(delivery.id, outcome);
                     void serially(pumpHumanQueue);
                     return ack(delivery, outcome);

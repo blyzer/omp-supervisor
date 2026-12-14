@@ -41,3 +41,14 @@ func TestCapabilitiesThroughMCP(t *testing.T) {
 		t.Fatalf("bad callback summary: %s", data)
 	}
 }
+
+func TestCapabilityActionScopes(t *testing.T) {
+	setupFakeBackend(t)
+	writePolicy(t, `{"anonymous":{"ops":["capabilities","cron:list","result"]}}`)
+	got := callAs(t, policyServer(t), "", "capabilities", map[string]any{})
+	ops := got["operations"].(map[string]any)
+	actions := ops["cron"].(map[string]any)["actions"].(map[string]any)
+	if actions["list"] != true || actions["create"] != false || ops["cancel"].(map[string]any)["allowed"] != false || ops["result"].(map[string]any)["allowed"] != true || got["implementation"].(map[string]any)["distribution"] != "blyzer" {
+		t.Fatalf("unexpected discovery: %v", got)
+	}
+}

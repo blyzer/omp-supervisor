@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "strict": true, "noUncheckedIndexedAccess": true },
+  "include": ["client/contracts.ts", "client/ownership.ts", "client/distribution.ts", "client/discovery.ts"]
+}

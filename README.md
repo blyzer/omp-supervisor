@@ -25,16 +25,45 @@ Three concepts stay separate across every tool:
 
 ## Install
 
+### Using the fork hub
+
+For retryable launches, use this branch's Go hub. From a checkout with Go 1.23+ and Node.js installed, run the following before opening OMP.
+
+```sh
+cd plugins/supervisor
+npm run build:hub
+```
+
+This installs a platform-specific binary under `~/.omp/supervisor/bin/`. A running service is left alone. Check `/supervisor status` for the connected distribution and confirmed retry support. Restart your existing hub separately when ready to switch binaries.
+
+Local bootstrap selects an absolute `SUPERVISOR_BINARY` path first. Otherwise it uses the locally built fork unless you explicitly select a GitHub release repository with `SUPERVISOR_RELEASE_REPO=owner/repo`. Without either, ordinary jobs can use the upstream Xytronix v0.7.2 release. The downloaded binary cache includes repository, version and platform. A custom release must provide matching v0.7.2 assets and SHA256SUMS.
+
+The client checks the caller's `capabilities` response before every keyed spawn or schedule. An unavailable, denied or incompatible response stops the launch. Ordinary unkeyed calls still work on older hubs. Hub discovery includes implementation identity, per-operation permissions and readiness, plus per-action cron permissions. Target availability and resource limits still depend on the selected machine.
+
+### Choosing tools
+
+Set global OMP settings or override them at startup with `SUPERVISOR_FEATURE_REMOTE`, `SUPERVISOR_FEATURE_CRON` and `SUPERVISOR_FEATURE_TRACKING`.
+
+```json
+{"supervisor":{"features":{"remote":"auto","cron":"supervisor","tracking":"disabled"}}}
+```
+
+- `auto` keeps existing names and fills gaps. Status reports inactive tools and incompatible schemas. A name alone never establishes native ownership.
+- `native` requires a built-in tool. The plugin reports a missing or incompatible provider without registering a substitute.
+- `supervisor` requests the plugin tool. If the name is occupied, the plugin uses `supervisor_remote` or `supervisor_cron` unless that alias is occupied too.
+- `disabled` suppresses that plugin tool. Existing host tools and the explicit `/supervisor cron` command remain available.
+- Tracking accepts `auto` (only for plugin-owned jobs) or `disabled` (read results by job ID). Restart OMP after changing these settings.
+
 ### Plugin install
 
 Install the plugin inside `omp`:
 
 ```sh
-omp plugin marketplace add Xytronix/omp-supervisor
+omp plugin marketplace add blyzer/omp-supervisor
 omp plugin install omp-supervisor@omp-supervisor
 ```
 
-For single-host use, no extra configuration is required. On your first interactive session, the extension downloads the `supervisor` binary for your platform (`linux`, `darwin`, or `windows` on `amd64` or `arm64`), verifies its checksum against the release `SHA256SUMS`, starts the service on `127.0.0.1:18200`, and writes `~/.omp/agent/supervisor-connection.json`. Later sessions reuse the running service and restart it if it stops.
+When using release bootstrap, the first interactive session downloads the `supervisor` binary for your platform (`linux`, `darwin`, or `windows` on `amd64` or `arm64`), verifies its checksum against the release `SHA256SUMS`, starts the service on `127.0.0.1:18200`, and writes `~/.omp/agent/supervisor-connection.json`. Later sessions reuse the running service and restart it if it stops.
 
 - Set `SUPERVISOR_BOOTSTRAP=0` to disable automatic binary download and local startup.
 - Headless sessions (print mode, RPC mode, and subagents) skip bootstrap and agent registration unless `SUPERVISOR_AGENT_FORCE=1` is set.
@@ -742,4 +771,4 @@ The tests require Bun. The check compiles the sources and fails if any checked-i
 | `client/omp-supervisor-agent.mts` | `src/client/omp-supervisor-agent.mjs` |
 | `client/omp-rpc-host.mts` | `src/client/omp-rpc-host.mjs` |
 
-Keep runtime imports limited to Node built-ins so each file can still be deployed individually.
+The build bundles local modules in memory using esbuild. Keep external runtime imports limited to Node built-ins so each file can still be deployed individually. The capability modules also pass a separate strict TypeScript check.

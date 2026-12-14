@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { AgentSource, HubResponse, HubError } from "./contracts.js";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";

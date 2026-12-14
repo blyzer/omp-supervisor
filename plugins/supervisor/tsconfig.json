@@ -12,7 +12,8 @@
     ],
     "skipLibCheck": true,
     "noEmitOnError": true,
-    "outDir": "dist-client",
+    "noEmit": true,
+    "noImplicitReturns": true,
     "rootDir": "client",
     "newLine": "lf"
   },
