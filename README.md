@@ -39,6 +39,7 @@ For single-host use, no extra configuration is required. On your first interacti
 - Set `SUPERVISOR_BOOTSTRAP=0` to disable automatic binary download and local startup.
 - Headless sessions (print mode, RPC mode, and subagents) skip bootstrap and agent registration unless `SUPERVISOR_AGENT_FORCE=1` is set.
 - If a standalone extension already exists at `~/.omp/agent/extensions/supervisor-agent.js`, the plugin stays inactive and displays a warning so the session is not registered twice. Delete that file or uninstall the plugin to keep one copy.
+- The plugin does not mount the Supervisor MCP server into sessions: the `remote` and `cron` tools cover its operations over HTTP. To call the raw MCP tools anyway, add `<SUPERVISOR_URL>/mcp` to your own `omp` MCP configuration.
 
 ### Server binary
 
@@ -389,7 +390,7 @@ Without a policy file or machine `policy` blocks, every caller may use every too
 
 `policy.json` maps named callers to SHA-256 digests of secret caller tokens (`printf %s "$TOKEN" | sha256sum`). Clients send their token in one of two ways:
 
-- **`X-Supervisor-Caller-Token` header:** Set `SUPERVISOR_CALLER_TOKEN` or `caller_token` in `~/.omp/agent/supervisor-connection.json`. The plugin's `.mcp.json` forwards `SUPERVISOR_CALLER_TOKEN` automatically.
+- **`X-Supervisor-Caller-Token` header:** Set `SUPERVISOR_CALLER_TOKEN` or `caller_token` in `~/.omp/agent/supervisor-connection.json`. The `remote` and `cron` tools send it on every Supervisor call.
 - **`Authorization` bearer header (`Authorization: Bearer`):** If `X-Supervisor-Caller-Token` is absent, a bearer token whose SHA-256 matches a caller identifies that caller. Listing a registry enrollment token's hash identifies clients that authenticate with it.
 
 Requests without a recognized token are treated as `anonymous`. When `SUPERVISOR_MCP_AUTH` requires authentication, a recognized caller token also passes the `/mcp` bearer gate. Behind an MCP proxy or gateway, forward `X-Supervisor-Caller-Token` from the caller because identity is possession of the token, never the network hop. Treat caller tokens as secrets (`0600` files, private transport).
@@ -508,7 +509,7 @@ Use `remote` op `schedule` (MCP tool `schedule`) to queue a prompt that starts a
 
 ### Recurring jobs with `cron`
 
-The plugin registers the `cron` tool and `/supervisor cron`. Each cron run is a regular Supervisor job with its own `omp` session, visible in `jobs` and readable via `result`. Definitions live under `<SUPERVISOR_DATA_DIR>/crons` and full reports under `crons/reports/<cron_id>/<job_id>.md`, so schedules keep running after `omp` exits and resume after Supervisor restarts.
+The plugin registers the `cron` tool and `/supervisor cron`. Each cron run is a regular Supervisor job with its own `omp` session, visible in `jobs` and readable via `result`. Definitions live under `<SUPERVISOR_DATA_DIR>/crons` and full reports under `crons/reports/<cron_id>/<job_id>.md`, so schedules keep running after `omp` exits and resume after Supervisor restarts. Replies come back as compact lines (one per cron or run, report previews cut to 200 characters); the raw reply stays in the tool result's details.
 
 - **Schedule syntax:** `every 2m` or `every 1h30m` (minimum `1m`), `cron 0 9 * * 1-5` (5-field expression or `@hourly`, `@daily`, `@weekly`, `@monthly`), `at 2026-12-08T09:00:00Z`, `at 14:05`, or `in 2h`. Pass `tz` (IANA zone) for cron expressions and wall-clock times.
 - **Per-run options:** `cwd`, `machine`, `model`, `thinking`, `fallback`, `maxTime` (default `30m`, max `24h`), `tools`, `maxCost`, and `yolo`.
@@ -563,7 +564,7 @@ $env:SUPERVISOR_URL = "http://100.x.y.z:18200"
 $env:SUPERVISOR_TOKEN = (Get-Content "$HOME/.omp/supervisor/hub-token" -Raw).Trim()
 ```
 
-Environment variables reach `.mcp.json`, the `remote` tool, and agent registration. Putting `url` and `token` in `~/.omp/agent/supervisor-connection.json` also works because the plugin exports them during load. Any client whose `SUPERVISOR_URL` differs from its local hub address skips local bootstrap.
+Environment variables reach the `remote` and `cron` tools and agent registration. Putting `url` and `token` in `~/.omp/agent/supervisor-connection.json` also works: the plugin reads the file at session start and never exports it into `process.env`. Any client whose `SUPERVISOR_URL` differs from its local hub address skips local bootstrap.
 
 ### Authentication and token model
 

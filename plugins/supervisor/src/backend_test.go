@@ -105,7 +105,7 @@ func setupFakeBackend(t *testing.T) (*fakeBackend, string) {
 		backendCache = map[string]agentBackend{}
 		backendCacheMu.Unlock()
 	})
-	writeMachines(t, `{"cloud":{"kind":"fake","description":"Fake cloud"},"remote-host":{"sshHost":"farm","command":"runner","home":"/h"}}`)
+	writeMachines(t, `{"cloud":{"kind":"fake","description":"Fake cloud"},"nyc2":{"sshHost":"farm","command":"runner","home":"/h"}}`)
 	oldStore, oldSchedules := globalStore, globalSchedules
 	base := t.TempDir()
 	store, err := newJobStore(base)
@@ -204,6 +204,7 @@ func TestBackendJobLifecycle(t *testing.T) {
 	if c["status"] != "canceled" || c["canceled"] != true || fake.cancels() != 1 {
 		t.Fatalf("cancel = %v cancels=%d", c, fake.cancels())
 	}
+
 	fake.set("done", "late")
 	time.Sleep(30 * time.Millisecond)
 	if _, st := callTool(t, handleStatus, map[string]any{"job_id": id}); st["status"] != "canceled" {
@@ -256,10 +257,39 @@ func TestBackendCapabilitiesGateOperations(t *testing.T) {
 	}
 }
 
+func TestSelfHostedSteerModeReportsQueuedACPInput(t *testing.T) {
+	for kind, want := range map[string]string{"acp": steerModeFollowUp, "grok-agent": steerModeFollowUp, "codex-app-server": steerModeTurn} {
+		b, err := backendFactories[kind]("m", map[string]any{"command": []any{"agent-bin"}})
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		caps := capabilitiesOf(b)
+		if !caps.Steer || caps.SteerMode != want {
+			t.Fatalf("%s caps = %+v, want steer with mode %q", kind, caps, want)
+		}
+		raw, _ := json.Marshal(caps)
+		if !strings.Contains(string(raw), `"steerMode":"`+want+`"`) {
+			t.Fatalf("%s caps json = %s", kind, raw)
+		}
+	}
+}
+
+func TestEveryBackendKindHasSpawnOptionAllowlist(t *testing.T) {
+	for kind := range backendFactories {
+		if kind == "fake" {
+			continue
+		}
+		if _, ok := backendSpawnOptions[kind]; !ok {
+			t.Errorf("backend kind %q has no backendSpawnOptions entry", kind)
+		}
+	}
+}
+
 func TestBackendDeadlineReleasesVendorJob(t *testing.T) {
 	fake, _ := setupFakeBackend(t)
 	_, run := callTool(t, handleRun, map[string]any{"machine": "cloud", "prompt": "p", "max_time": "1h"})
 	id := run["job_id"].(string)
+
 	job := globalStore.get(id)
 	job.mu.Lock()
 	job.deadlineTimer.Stop()
@@ -267,6 +297,7 @@ func TestBackendDeadlineReleasesVendorJob(t *testing.T) {
 	job.mu.Unlock()
 	globalStore.expireDeadline(job)
 	waitStatus(t, id, "error")
+
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		_, st := callTool(t, handleStatus, map[string]any{"job_id": id})

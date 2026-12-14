@@ -55,7 +55,13 @@ func newCodexAppServerBackend(alias string, options map[string]any) (agentBacken
 	default:
 		return nil, fmt.Errorf("login must be api_key or chatgpt_tokens, got %q", p)
 	}
-	return newSelfHostedBackend("codex-app-server", alias, options, []string{"codex", "app-server"}, func(*selfHostedBackend) agentProtocol { return &codexProtocol{} })
+	b, err := newSelfHostedBackend("codex-app-server", alias, options, []string{"codex", "app-server"}, func(*selfHostedBackend) agentProtocol { return &codexProtocol{} })
+	if err != nil {
+		return nil, err
+	}
+
+	b.steerMode = steerModeTurn
+	return b, nil
 }
 
 type codexThread struct {
@@ -212,6 +218,7 @@ func (p *codexProtocol) runTurn(s *agentSession, text string) {
 		p.turnID = resp.Turn.ID
 	}
 	s.mu.Unlock()
+
 	p.finish(s, resp.Turn)
 }
 
@@ -246,6 +253,7 @@ func (p *codexProtocol) steerTurn(ctx context.Context, s *agentSession, text str
 	}
 	err := s.rpc.call(ctx, "turn/steer", map[string]any{"threadId": thread, "expectedTurnId": tid, "input": codexTextInput(text)}, nil)
 	if err != nil {
+
 		var w *rpcWireError
 		if errors.As(err, &w) {
 			return false, nil

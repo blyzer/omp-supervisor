@@ -69,7 +69,7 @@ function agentPromptSource(source) {
     return out;
 }
 
-const SUPERVISOR_PLUGIN_VERSION = "0.7.1";
+const SUPERVISOR_PLUGIN_VERSION = "0.7.2";
 const SUPERVISOR_RELEASE_REPO = "Xytronix/omp-supervisor";
 const DEFAULT_HUB_URL = "";
 const SUPERVISOR_PORT = Number.isSafeInteger(Number(process.env.SUPERVISOR_PORT)) && Number(process.env.SUPERVISOR_PORT) > 0 ? Number(process.env.SUPERVISOR_PORT) : 18200;
@@ -105,10 +105,8 @@ const TOOL_RESULT_MAX_CHARS = 2000;
 const LIVE_TEXT_MAX = 4000;
 const DISPLAY_MAX_LINES = 5000;
 const TRANSCRIPT_TEXT_LINES = 200;
-const EXPORTED_ENV = (globalThis[Symbol.for("omp-supervisor.exported-env")] ??= {});
 function userEnv(name) {
-    const value = String(process.env[name] || "").trim();
-    return value && value !== EXPORTED_ENV[name] ? value : "";
+    return String(process.env[name] || "").trim();
 }
 let ompSupervisorMcpUrl = () => "";
 let ompCallerModelPolicy = _ctx => undefined;
@@ -299,12 +297,6 @@ function sameOrigin(a, b) {
 
 function mcpBaseUrl(endpoint) {
     return endpoint.mcpUrl.replace(/\/mcp$/, "");
-}
-
-function exportClientEnv() {
-    const endpoint = resolveEndpoint();
-    if (!userEnv("SUPERVISOR_URL")) process.env.SUPERVISOR_URL = EXPORTED_ENV.SUPERVISOR_URL = endpoint.url;
-    if (!userEnv("SUPERVISOR_TOKEN") && endpoint.token) process.env.SUPERVISOR_TOKEN = EXPORTED_ENV.SUPERVISOR_TOKEN = endpoint.token;
 }
 
 function supervisorAssetName() {
@@ -1543,15 +1535,70 @@ function cronArgs(params, sessionId, ctx) {
     return args;
 }
 
+const cronTime = value => typeof value === "string" && value && !value.startsWith("0001-") ? value : "";
+const CRON_REPORT_PREVIEW = 200;
+const CRON_DONE = { create: "created", update: "updated", pause: "paused", resume: "resumed", run: "run requested" };
+
+function cronLine(c) {
+    const state = c.done ? "done" : c.enabled ? (c.active_job_id ? `running ${c.active_job_id}` : `next ${cronTime(c.next_run_at) || "-"}`) : "paused";
+    const last = c.last_status ? `, last ${c.last_status}` : "";
+    const to = Array.isArray(c.deliver) && c.deliver.length ? `, to ${c.deliver.join("+")}` : "";
+    return `${c.cron_id}  ${c.name}  [${c.schedule}]  ${state}${last}, ${c.run_count ?? 0} runs${to}`;
+}
+
 function formatCronList(payload) {
     const crons = Array.isArray(payload?.crons) ? payload.crons : [];
     if (crons.length === 0) return "No crons. Create one with /supervisor cron add <schedule> -- <prompt>.";
-    return crons.map(c => {
-        const state = c.done ? "done" : c.enabled ? (c.active_job_id ? `running ${c.active_job_id}` : `next ${c.next_run_at ?? "-"}`) : "paused";
-        const last = c.last_status ? `, last ${c.last_status}` : "";
-        const to = Array.isArray(c.deliver) && c.deliver.length ? `, to ${c.deliver.join("+")}` : "";
-        return `${c.cron_id}  ${c.name}  [${c.schedule}]  ${state}${last}, ${c.run_count ?? 0} runs${to}`;
-    }).join("\n");
+    return crons.map(cronLine).join("\n");
+}
+
+function cronRunLine(run) {
+    const started = cronTime(run.started_at), ended = cronTime(run.ended_at);
+    const took = started && ended ? ` (${elapsedLabel(Date.parse(ended) - Date.parse(started))})` : "";
+    const fields = [run.job_id || "-", run.trigger || "-", run.status || "-", `${started || cronTime(run.scheduled_for) || "-"}${ended ? ` -> ${ended}` : ""}${took}`];
+    if (run.attempt) fields.push(`attempt ${run.attempt}`);
+    if (run.error) fields.push(`error: ${oneLine(run.error, CRON_REPORT_PREVIEW)}`);
+    if (run.report) fields.push(`report: ${oneLine(run.report, CRON_REPORT_PREVIEW)}`);
+    return fields.join("  ");
+}
+
+function cronRunLines(runs) {
+    if (runs.length === 0) return ["no runs yet"];
+    const lines = runs.map(cronRunLine);
+    if (runs.some(run => run.job_id && oneLine(run.report, Infinity).length > CRON_REPORT_PREVIEW)) lines.push(`Report previews stop at ${CRON_REPORT_PREVIEW} chars; remote op \`result\` with \`to\` set to a run's job id returns the full report.`);
+    return lines;
+}
+
+function cronScheduleLabel(s) {
+    if (!isRecord(s)) return String(s ?? "-");
+    const base = s.kind === "cron" ? `cron ${s.expr}` : s.kind === "every" ? `every ${s.every}` : s.kind === "at" ? `at ${s.at}` : String(s.kind);
+    return s.tz ? `${base} ${s.tz}` : base;
+}
+
+const cronTargetLabel = t => isRecord(t) ? `${t.type}${t.to || t.path || t.url || t.tool ? `:${t.to || t.path || t.url || t.tool}` : ""}` : String(t);
+
+function formatCronGet(payload) {
+    const c = isRecord(payload.cron) ? payload.cron : {};
+    const lines = [cronLine({ ...c, cron_id: c.id ?? payload.cron_id, schedule: cronScheduleLabel(c.schedule), deliver: [] })];
+    lines.push(`prompt: ${oneLine(c.prompt, CRON_REPORT_PREVIEW)}`);
+    const launch = [["machine", c.machine], ["cwd", c.cwd], ["model", c.model], ["thinking", c.thinking], ["fallback", c.fallback], ["max time", c.max_time], ["max cost", c.max_cost], ["tools", Array.isArray(c.tools) ? c.tools.join(",") : ""], ["retries", c.retries], ["missed", c.missed]]
+        .filter(([, value]) => value !== undefined && value !== "").map(([key, value]) => `${key} ${value}`);
+    if (c.yolo) launch.push("yolo");
+    if (launch.length) lines.push(`launch: ${launch.join(", ")}`);
+    if (Array.isArray(c.deliver) && c.deliver.length) lines.push(`deliver: ${c.deliver.map(cronTargetLabel).join(", ")}`);
+    const times = [["created", cronTime(c.created_at)], ["updated", cronTime(c.updated_at)], ["last run", cronTime(c.last_run_at)], ["retry at", cronTime(c.retry_at)]].filter(([, value]) => value).map(([key, value]) => `${key} ${value}`);
+    if (c.failure_streak) times.push(`failure streak ${c.failure_streak}`);
+    if (times.length) lines.push(times.join(", "));
+    lines.push("runs:", ...cronRunLines(Array.isArray(payload.runs) ? payload.runs : []));
+    return lines.join("\n");
+}
+
+function formatCronResult(action, payload) {
+    if (action === "list") return formatCronList(payload);
+    if (action === "get") return formatCronGet(payload);
+    if (action === "history") return [`${payload.cron_id} runs, newest first:`, ...cronRunLines(Array.isArray(payload.runs) ? payload.runs : [])].join("\n");
+    if (action === "delete") return `deleted ${payload.cron_id}${payload.note ? `; ${payload.note}` : ""}`;
+    return `${CRON_DONE[action]}: ${cronLine(payload)}`;
 }
 
 function parseCronCommand(rest) {
@@ -1628,7 +1675,7 @@ function createCronTool(pi) {
             const res = await callSupervisorTool(resolveEndpoint(), "cron", args, { signal, timeoutMs: 30000 });
             if (!res.ok) return { content: [{ type: "text", text: `Supervisor cron ${params.action} failed: ${res.error}` }], details: { action: params.action }, isError: true };
             const payload = parseRecord(res.text);
-            const text = params.action === "list" && payload ? formatCronList(payload) : res.text;
+            const text = payload ? formatCronResult(params.action, payload) : res.text;
             return { content: [{ type: "text", text }], details: { action: params.action, ...(payload ? { payload } : {}) } };
         },
     };
@@ -1639,7 +1686,7 @@ async function cronCommand(rest, ctx) {
     const res = await callSupervisorTool(resolveEndpoint(), "cron", cronArgs(params, ctx?.sessionManager?.getSessionId?.() || "", ctx), { timeoutMs: 30000 });
     if (!res.ok) return `/supervisor cron ${params.action} failed: ${res.error}`;
     const payload = parseRecord(res.text);
-    return params.action === "list" && payload ? formatCronList(payload) : res.text;
+    return payload ? formatCronResult(params.action, payload) : res.text;
 }
 
 function runProcess(command, args, { input, timeoutMs = 60000 } = {}) {
@@ -1994,7 +2041,6 @@ export default function supervisorAgent(pi) {
     }
     ompSupervisorMcpUrl = () => readOmpSupervisorMcpUrl(pi);
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
-    if (RUNS_AS_PLUGIN) exportClientEnv();
     const tracker = createJobTracker(pi);
     pi.registerTool(createCronTool(pi));
     let stopCurrent = async () => { };
@@ -2045,7 +2091,7 @@ export default function supervisorAgent(pi) {
                 text = `/supervisor ${sub} failed: ${errorMessage(error)}`;
             }
             if (text === undefined) return;
-            if (ctx.hasUI) pi.sendMessage({ customType: COMMAND_MESSAGE_TYPE, content: text, display: true });
+            if (ctx.hasUI) pi.sendMessage({ customType: COMMAND_MESSAGE_TYPE, content: text, display: true, ...(sub === "transcript" ? { excludeFromContext: true } : {}) });
             else process.stdout.write(`${text}\n`);
         },
     });
@@ -2095,7 +2141,7 @@ export default function supervisorAgent(pi) {
                 if (await ensureSupervisorService()) {
                     writeConnectionConfig();
                     if (!wasRunning && ctx.hasUI)
-                        ctx.ui?.notify?.("Supervisor service started. The remote tool works now; run /mcp reconnect omp-supervisor:supervisor to load its MCP tools in this session.", "info");
+                        ctx.ui?.notify?.("Supervisor service started. The remote tool works now.", "info");
                 }
             } catch { }
         }

@@ -222,13 +222,15 @@ type Job struct {
 	deadlineMessage string `json:"-"`
 	recovered       bool   `json:"-"`
 
-	turnObserved        bool       `json:"-"`
-	turnBusy            bool       `json:"-"`
-	turnBusySince       time.Time  `json:"-"`
-	lastTurnEndedAt     time.Time  `json:"-"`
-	backendMu           sync.Mutex `json:"-"`
-	backendDelivered    bool       `json:"-"`
-	needsMetadataReplay bool       `json:"-"`
+	turnObserved    bool      `json:"-"`
+	turnBusy        bool      `json:"-"`
+	turnBusySince   time.Time `json:"-"`
+	lastTurnEndedAt time.Time `json:"-"`
+
+	backendMu        sync.Mutex `json:"-"`
+	backendDelivered bool       `json:"-"`
+
+	needsMetadataReplay bool `json:"-"`
 }
 
 type JobStore struct {
@@ -1195,7 +1197,7 @@ func registerTools(s *server.MCPServer) {
 	s.AddTool(runTool, handleRun)
 
 	s.AddTool(mcp.NewTool("machines",
-		mcp.WithDescription("List launch targets: the Supervisor host, every administrator-configured remote alias, and agent backends (cloud agents such as devin, factory, cursor, grok-cloud, jules or copilot, or self-hosted agent servers of kind acp, grok-agent and codex-app-server; capabilities.launch.transport = their kind), even without live sessions. Returns machine ids for run.machine, optional declared host metadata, default_cwd and supported launch/session capabilities. Configuration is not proof of reachability; this does not probe hosts. Use agents for registered sessions and running steerable jobs. With machine set to an agent backend: its modes and inventory kinds, or with inventory one inventory (e.g. sessions, playbooks, knowledge, secrets, snapshots, platform; self-hosted kinds: sessions, models, live)."),
+		mcp.WithDescription("List launch targets: the Supervisor host, every administrator-configured remote alias, and agent backends (cloud agents such as devin, factory, cursor, grok-cloud, jules or copilot, or self-hosted agent servers of kind acp, grok-agent and codex-app-server; capabilities.launch.transport = their kind), even without live sessions. Returns machine ids for run.machine, optional declared host metadata, default_cwd and supported launch/session capabilities. An agent backend's capabilities.backend lists steer, resume, cancel and events; its optional steerMode says how steer input lands: \"steer\" reaches the running turn, \"follow_up\" waits until the current turn ends (absent: not stated). Configuration is not proof of reachability; this does not probe hosts. Use agents for registered sessions and running steerable jobs. With machine set to an agent backend: its modes and inventory kinds, or with inventory one inventory (e.g. sessions, playbooks, knowledge, secrets, snapshots, platform; self-hosted kinds: sessions, models, live)."),
 		mcp.WithString("machine", mcp.Description("Agent backend machine to inspect")),
 		mcp.WithString("inventory", mcp.Description("Inventory kind to list for that backend")),
 		mcp.WithString("query", mcp.Description("Inventory: substring filter")),
@@ -1427,6 +1429,7 @@ type jobSpec struct {
 	Tools []string
 
 	MaxCost string
+
 	Options map[string]any
 
 	Caller callerIdentity
