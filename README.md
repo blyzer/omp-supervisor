@@ -720,3 +720,26 @@ go build -o supervisor .
 ```
 
 Licensed under the [MIT License](LICENSE). Release binaries on the [releases](https://github.com/Xytronix/omp-supervisor/releases) page are built from the source in this repository.
+
+### Building the TypeScript clients
+
+Released clients ship as self-contained JavaScript. Installing the plugin or copying a client needs no compiler or npm dependencies.
+
+Edit the sources under `plugins/supervisor/client/`. From `plugins/supervisor`, run:
+
+```sh
+npm ci
+npm run build:client
+npm run check:client
+npm run test:client
+```
+
+The tests require Bun. The check compiles the sources and fails if any checked-in output differs. Commit the generated JavaScript alongside source changes.
+
+| Source | Shipped JavaScript |
+| --- | --- |
+| `client/supervisor-agent.ts` | `extensions/supervisor-agent.js` and `src/client/supervisor-agent.extension.js` |
+| `client/omp-supervisor-agent.mts` | `src/client/omp-supervisor-agent.mjs` |
+| `client/omp-rpc-host.mts` | `src/client/omp-rpc-host.mjs` |
+
+Keep runtime imports limited to Node built-ins so each file can still be deployed individually.

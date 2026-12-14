@@ -1,3 +1,4 @@
+// Generated from plugins/supervisor/client by npm run build:client.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -202,12 +203,14 @@ export async function runHost() {
                 }
                 catch { }
             }
-            setTimeout(() => { if (process.platform !== "win32") {
-                try {
-                    process.kill(-child.pid, "SIGKILL");
+            setTimeout(() => {
+                if (process.platform !== "win32") {
+                    try {
+                        process.kill(-child.pid, "SIGKILL");
+                    }
+                    catch { }
                 }
-                catch { }
-            } }, 1500).unref();
+            }, 1500).unref();
         }, 2000);
         killTimer.unref();
     };
@@ -260,13 +263,15 @@ export async function runHost() {
                     fs.writeFileSync(overlay, JSON.stringify(options.config), { mode: 0o600 });
                     options.args = [`--config=${overlay}`, ...options.args];
                 }
-                const dropOverlay = () => { if (overlayDir) {
-                    try {
-                        fs.rmSync(overlayDir, { recursive: true, force: true });
+                const dropOverlay = () => {
+                    if (overlayDir) {
+                        try {
+                            fs.rmSync(overlayDir, { recursive: true, force: true });
+                        }
+                        catch { }
+                        overlayDir = "";
                     }
-                    catch { }
-                    overlayDir = "";
-                } };
+                };
                 process.on("exit", dropOverlay);
                 child = spawn(binary, options.args, { cwd: options.cwd, env: childEnv(), stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32", windowsHide: true });
                 child.stdout.pipe(process.stdout);

@@ -1,3 +1,4 @@
+// Generated from plugins/supervisor/client by npm run build:client.
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -68,7 +69,6 @@ function agentPromptSource(source) {
     }
     return out;
 }
-
 const SUPERVISOR_PLUGIN_VERSION = "0.7.2";
 const SUPERVISOR_RELEASE_REPO = "Xytronix/omp-supervisor";
 const DEFAULT_HUB_URL = "";
@@ -83,7 +83,8 @@ const looseCopyPath = () => path.join(agentDir(), "extensions", "supervisor-agen
 const RUNS_AS_PLUGIN = (() => {
     try {
         return existsSync(fileURLToPath(new URL("../.omp-plugin/plugin.json", import.meta.url)));
-    } catch {
+    }
+    catch {
         return false;
     }
 })();
@@ -110,23 +111,25 @@ function userEnv(name) {
 }
 let ompSupervisorMcpUrl = () => "";
 let ompCallerModelPolicy = _ctx => undefined;
-
 function readLayerSetting(raw, key) {
-    if (!raw || typeof raw !== "object") return undefined;
-    if (Object.hasOwn(raw, key)) return raw[key];
+    if (!raw || typeof raw !== "object")
+        return undefined;
+    if (Object.hasOwn(raw, key))
+        return raw[key];
     let cur = raw;
     for (const part of key.split(".")) {
-        if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, part)) return undefined;
+        if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, part))
+            return undefined;
         cur = cur[part];
     }
     return cur;
 }
-
 function readCallerModelPolicy(pi, ctx) {
     const layer = name => {
         try {
             return pi?.pi?.settings?.[name]?.();
-        } catch {
+        }
+        catch {
             return undefined;
         }
     };
@@ -139,11 +142,13 @@ function readCallerModelPolicy(pi, ctx) {
         out.models = Object.fromEntries(Object.entries(models).map(([id, efforts]) => [id, Array.isArray(efforts) ? efforts.filter(e => typeof e === "string") : []]));
         const routes = readLayerSetting(global, "modelPolicy.routes");
         if (routes && typeof routes === "object") {
-            const list = Object.values(routes).filter(v => typeof v === "string" && v.trim()).map(v => v.trim());
-            if (list.length) out.routes = list;
+            const list = Object.values(routes).filter((v) => typeof v === "string" && v.trim().length > 0).map(v => v.trim());
+            if (list.length)
+                out.routes = list;
         }
         const chainOnly = readLayerSetting(global, "modelPolicy.chainOnly");
-        if (Array.isArray(chainOnly) && chainOnly.length) out.chain_only = chainOnly.filter(v => typeof v === "string");
+        if (Array.isArray(chainOnly) && chainOnly.length)
+            out.chain_only = chainOnly.filter(v => typeof v === "string");
     }
     let enabled;
     for (const name of ["getProjectSettings", "getGlobalSettings"]) {
@@ -157,17 +162,20 @@ function readCallerModelPolicy(pi, ctx) {
     if (enabled) {
         const scope = [];
         for (const entry of enabled) {
-            if (typeof entry !== "string" || !entry.trim()) continue;
+            if (typeof entry !== "string" || !entry.trim())
+                continue;
             const pattern = entry.trim();
             let model;
             if (!/[*?[]/.test(pattern)) {
                 try {
                     model = ctx?.models?.resolve?.(pattern);
-                } catch { }
+                }
+                catch { }
             }
             scope.push(model?.provider && model?.id ? `${model.provider}/${model.id}` : pattern);
         }
-        if (scope.length) out.scope = scope;
+        if (scope.length)
+            out.scope = scope;
     }
     return out.models || out.scope ? out : undefined;
 }
@@ -176,90 +184,87 @@ function readOmpSupervisorMcpUrl(pi) {
         try {
             const raw = pi?.pi?.settings?.[layer]?.();
             const value = raw?.supervisor?.mcpUrl ?? raw?.["supervisor.mcpUrl"];
-            if (typeof value === "string" && value.trim()) return value.trim();
-        } catch { }
+            if (typeof value === "string" && value.trim())
+                return value.trim();
+        }
+        catch { }
     }
     return "";
 }
 const HUB_JOBS_PAGE_LIMIT = 200;
 const HUB_JOBS_MAX_PAGES = 10;
-
 const errorMessage = error => error instanceof Error ? error.message : String(error);
 const trimSlash = value => String(value || "").trim().replace(/\/+$/, "");
 const toPosix = value => String(value).split("\\").join("/");
-
 function readJsonObject(file) {
     let text;
     try {
         text = readFileSync(file, "utf8");
-    } catch (error) {
-        if (error?.code === "ENOENT") return undefined;
+    }
+    catch (error) {
+        if (error?.code === "ENOENT")
+            return undefined;
         throw error;
     }
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object`);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        throw new Error(`${file} is not a JSON object`);
     return parsed;
 }
-
 function writeJsonFile(file, value) {
     mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
     renameSync(tmp, file);
 }
-
 function dataDir() {
     return String(process.env.SUPERVISOR_DATA_DIR || "").trim() || supervisorHome();
 }
-
 function tokenFilePath() {
     return String(process.env.SUPERVISOR_REGISTRY_TOKEN_FILE || "").trim() || path.join(dataDir(), "registry-token");
 }
-
 function machinesFilePath() {
     return String(process.env.SUPERVISOR_REMOTE_MACHINES_FILE || "").trim() || path.join(supervisorHome(), "machines.json");
 }
-
 function readLocalToken() {
     const fromEnv = String(process.env.SUPERVISOR_REGISTRY_TOKEN || "").split(",").map(part => part.trim()).find(Boolean);
-    if (fromEnv) return fromEnv;
+    if (fromEnv)
+        return fromEnv;
     try {
         return readFileSync(tokenFilePath(), "utf8").split(/\r?\n/)[0].trim();
-    } catch {
+    }
+    catch {
         return "";
     }
 }
-
 function hubListenHost() {
     try {
         const host = readJsonObject(hubConfigPath())?.listenHost;
-        if (typeof host === "string" && host.trim()) return host.trim();
-    } catch { }
+        if (typeof host === "string" && host.trim())
+            return host.trim();
+    }
+    catch { }
     return "127.0.0.1";
 }
-
 function isLoopbackHost(host) {
     const h = String(host || "").replace(/^\[|\]$/g, "").toLowerCase();
     return h === "localhost" || h === "::1" || /^127\./.test(h);
 }
-
 function urlForHost(host) {
     const h = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
     return `http://${h.includes(":") ? `[${h}]` : h}:${SUPERVISOR_PORT}`;
 }
-
 function localUrl() {
     return urlForHost(hubListenHost());
 }
-
 function readConnection() {
     try {
         return { connection: readJsonObject(connectionPath()) ?? {}, invalid: false };
-    } catch {
+    }
+    catch {
         return { connection: {}, invalid: true };
     }
 }
-
 function resolveEndpoint() {
     const { connection, invalid } = readConnection();
     const local = localUrl();
@@ -274,7 +279,8 @@ function resolveEndpoint() {
     }
     if (!token && mode === "hub-local") {
         token = readLocalToken();
-        if (token) tokenSource = process.env.SUPERVISOR_REGISTRY_TOKEN ? "SUPERVISOR_REGISTRY_TOKEN" : tokenFilePath();
+        if (token)
+            tokenSource = process.env.SUPERVISOR_REGISTRY_TOKEN ? "SUPERVISOR_REGISTRY_TOKEN" : tokenFilePath();
     }
     const [mcpSource, mcpValue] = [
         ["SUPERVISOR_MCP_URL", String(process.env.SUPERVISOR_MCP_URL || "").trim()],
@@ -286,47 +292,43 @@ function resolveEndpoint() {
     const callerToken = userEnv("SUPERVISOR_CALLER_TOKEN") || (typeof connection.caller_token === "string" ? connection.caller_token.trim() : "");
     return { url, urlSource, token, tokenSource, mode, local, connection, invalid, mcpUrl, mcpSource, mcpToken, callerToken };
 }
-
 function sameOrigin(a, b) {
     try {
         return new URL(a).origin === new URL(b).origin;
-    } catch {
+    }
+    catch {
         return false;
     }
 }
-
 function mcpBaseUrl(endpoint) {
     return endpoint.mcpUrl.replace(/\/mcp$/, "");
 }
-
 function supervisorAssetName() {
     const osMap = { linux: "linux", darwin: "darwin", win32: "windows" };
     const archMap = { x64: "amd64", arm64: "arm64" };
     const osName = osMap[process.platform];
     const archName = archMap[process.arch];
-    if (!osName || !archName) return "";
+    if (!osName || !archName)
+        return "";
     return `supervisor-${osName}-${archName}${process.platform === "win32" ? ".exe" : ""}`;
 }
-
 function cachedBinaryName() {
     return `supervisor-${SUPERVISOR_PLUGIN_VERSION}${process.platform === "win32" ? ".exe" : ""}`;
 }
-
 async function supervisorHealthy(url = localUrl()) {
     try {
         const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(1500) });
         return res.ok;
-    } catch {
+    }
+    catch {
         return false;
     }
 }
-
 function supervisorBinDir() {
     const dir = path.join(supervisorHome(), "bin");
     mkdirSync(dir, { recursive: true });
     return dir;
 }
-
 async function sha256File(file) {
     return new Promise((resolve, reject) => {
         const hash = createHash("sha256");
@@ -336,66 +338,77 @@ async function sha256File(file) {
         stream.on("error", reject);
     });
 }
-
 async function ensureSupervisorBinary() {
     const asset = supervisorAssetName();
-    if (!asset) return "";
+    if (!asset)
+        return "";
     const dir = supervisorBinDir();
     const name = cachedBinaryName();
     const target = path.join(dir, name);
-    if (existsSync(target)) return target;
+    if (existsSync(target))
+        return target;
     const base = `https://github.com/${SUPERVISOR_RELEASE_REPO}/releases/download/v${SUPERVISOR_PLUGIN_VERSION}`;
     const sumsRes = await fetch(`${base}/SHA256SUMS`, { signal: AbortSignal.timeout(15000) });
-    if (!sumsRes.ok) throw new Error(`SHA256SUMS download failed: ${sumsRes.status}`);
+    if (!sumsRes.ok)
+        throw new Error(`SHA256SUMS download failed: ${sumsRes.status}`);
     const sums = await sumsRes.text();
     const expected = sums.split(/\r?\n/).map(line => line.trim().split(/\s+/)).filter(parts => parts[1]?.replace(/^\*/, "") === asset)[0]?.[0];
-    if (!expected) throw new Error(`no checksum for ${asset} in this release`);
+    if (!expected)
+        throw new Error(`no checksum for ${asset} in this release`);
     const tmp = `${target}.download`;
     const binRes = await fetch(`${base}/${asset}`, { signal: AbortSignal.timeout(120000) });
-    if (!binRes.ok) throw new Error(`binary download failed: ${binRes.status}`);
+    if (!binRes.ok)
+        throw new Error(`binary download failed: ${binRes.status}`);
     writeFileSync(tmp, Buffer.from(await binRes.arrayBuffer()), { mode: 0o700 });
     const actual = await sha256File(tmp);
     if (actual !== expected) {
-        try { unlinkSync(tmp); } catch { }
+        try {
+            unlinkSync(tmp);
+        }
+        catch { }
         throw new Error(`checksum mismatch for ${asset}`);
     }
     renameSync(tmp, target);
     for (const entry of readdirSync(dir)) {
         if (entry.startsWith("supervisor-") && entry !== name && !entry.endsWith(".download")) {
-            try { unlinkSync(path.join(dir, entry)); } catch { }
+            try {
+                unlinkSync(path.join(dir, entry));
+            }
+            catch { }
         }
     }
     return target;
 }
-
 function readServiceState() {
     try {
         const state = readJsonObject(serviceStatePath());
         return state && Number.isSafeInteger(state.pid) && state.pid > 0 ? state : undefined;
-    } catch {
+    }
+    catch {
         return undefined;
     }
 }
-
 function processAlive(pid) {
     try {
         process.kill(pid, 0);
         return true;
-    } catch (error) {
+    }
+    catch (error) {
         return error?.code === "EPERM";
     }
 }
-
 function pluginOwnsProcess(state) {
-    if (!state || !processAlive(state.pid)) return false;
-    if (process.platform !== "linux") return true;
+    if (!state || !processAlive(state.pid))
+        return false;
+    if (process.platform !== "linux")
+        return true;
     try {
         return readFileSync(`/proc/${state.pid}/cmdline`, "utf8").split("\0")[0] === state.binary;
-    } catch {
+    }
+    catch {
         return false;
     }
 }
-
 function spawnSupervisor(binary, listenHost) {
     mkdirSync(supervisorHome(), { recursive: true });
     const log = openSync(path.join(supervisorHome(), "plugin-service.log"), "a");
@@ -411,35 +424,37 @@ function spawnSupervisor(binary, listenHost) {
     writeJsonFile(serviceStatePath(), { pid: child.pid, binary, listenHost, port: SUPERVISOR_PORT, startedAt: new Date().toISOString() });
     return child.pid;
 }
-
 async function waitHealthy(url, wantHealthy, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-        if (await supervisorHealthy(url) === wantHealthy) return true;
+        if (await supervisorHealthy(url) === wantHealthy)
+            return true;
         await sleep(250);
     }
     return false;
 }
-
 async function ensureSupervisorService() {
     const url = localUrl();
-    if (await supervisorHealthy(url)) return true;
+    if (await supervisorHealthy(url))
+        return true;
     let binary;
     try {
         binary = await ensureSupervisorBinary();
-    } catch {
+    }
+    catch {
         return false;
     }
-    if (!binary) return false;
+    if (!binary)
+        return false;
     spawnSupervisor(binary, hubListenHost());
     return waitHealthy(url, true, 10000);
 }
-
 function writeConnectionConfig() {
     let existing = {};
     try {
         existing = readJsonObject(connectionPath()) ?? {};
-    } catch { }
+    }
+    catch { }
     const token = readLocalToken();
     const merged = {
         ...existing,
@@ -447,32 +462,36 @@ function writeConnectionConfig() {
         token: typeof existing.token === "string" && existing.token.trim() ? existing.token : token,
         machine: typeof existing.machine === "string" && existing.machine.trim() ? existing.machine : os.hostname(),
     };
-    if (!merged.token) return false;
-    if (!userEnv("SUPERVISOR_URL") && !userEnv("SUPERVISOR_TOKEN")) writeJsonFile(connectionPath(), merged);
+    if (!merged.token)
+        return false;
+    if (!userEnv("SUPERVISOR_URL") && !userEnv("SUPERVISOR_TOKEN"))
+        writeJsonFile(connectionPath(), merged);
     return true;
 }
-
 function mcpResultText(result) {
-    if (!result || typeof result !== "object" || !Array.isArray(result.content)) return "";
+    if (!result || typeof result !== "object" || !Array.isArray(result.content))
+        return "";
     return result.content.filter(block => block && typeof block.text === "string").map(block => block.text).join("\n");
 }
-
 function parseRecord(text) {
     try {
         const parsed = JSON.parse(text);
         return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
-    } catch {
+    }
+    catch {
         return undefined;
     }
 }
-
 async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 30000 } = {}) {
-    if (signal?.aborted) return { ok: false, error: "aborted" };
+    if (signal?.aborted)
+        return { ok: false, error: "aborted" };
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
-    if (endpoint.mcpToken) headers.Authorization = `Bearer ${endpoint.mcpToken}`;
-    if (endpoint.callerToken) headers["X-Supervisor-Caller-Token"] = endpoint.callerToken;
+    if (endpoint.mcpToken)
+        headers.Authorization = `Bearer ${endpoint.mcpToken}`;
+    if (endpoint.callerToken)
+        headers["X-Supervisor-Caller-Token"] = endpoint.callerToken;
     let res, payload;
     try {
         res = await fetch(endpoint.mcpUrl, {
@@ -482,38 +501,49 @@ async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 30
             headers,
             body: JSON.stringify({ jsonrpc: "2.0", id: `omp-plugin-${Date.now()}`, method: "tools/call", params: { name, arguments: args } }),
         });
-        if (res.status === 401) return { ok: false, error: `HTTP 401: ${endpoint.mcpUrl} requires its registry token; set SUPERVISOR_TOKEN to the hub's registry-token` };
-        if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+        if (res.status === 401)
+            return { ok: false, error: `HTTP 401: ${endpoint.mcpUrl} requires its registry token; set SUPERVISOR_TOKEN to the hub's registry-token` };
+        if (!res.ok)
+            return { ok: false, error: `HTTP ${res.status}` };
         if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
             for (const line of (await res.text()).split("\n")) {
                 const trimmed = line.trim();
-                if (!trimmed.startsWith("data:")) continue;
+                if (!trimmed.startsWith("data:"))
+                    continue;
                 const data = trimmed.slice(5).trim();
-                if (!data || data === "[DONE]") continue;
+                if (!data || data === "[DONE]")
+                    continue;
                 try {
                     payload = JSON.parse(data);
-                } catch { }
+                }
+                catch { }
             }
-        } else {
+        }
+        else {
             payload = await res.json();
         }
-    } catch (error) {
-        if (timeout.aborted) return { ok: false, error: `Supervisor ${name} timed out` };
-        if (signal?.aborted) return { ok: false, error: "aborted" };
+    }
+    catch (error) {
+        if (timeout.aborted)
+            return { ok: false, error: `Supervisor ${name} timed out` };
+        if (signal?.aborted)
+            return { ok: false, error: "aborted" };
         return { ok: false, error: `${endpoint.mcpUrl} unreachable: ${errorMessage(error)}` };
     }
-    if (!payload || typeof payload !== "object") return { ok: false, error: "empty MCP response" };
-    if (payload.error) return { ok: false, error: typeof payload.error.message === "string" ? payload.error.message : "MCP error" };
+    if (!payload || typeof payload !== "object")
+        return { ok: false, error: "empty MCP response" };
+    if (payload.error)
+        return { ok: false, error: typeof payload.error.message === "string" ? payload.error.message : "MCP error" };
     const result = payload.result;
-    if (result?.isError) return { ok: false, error: mcpResultText(result).trim() || `${name} rejected` };
+    if (result?.isError)
+        return { ok: false, error: mcpResultText(result).trim() || `${name} rejected` };
     return { ok: true, result, text: mcpResultText(result) };
 }
-
 const NAME_STOP_WORDS = new Set("a an the and or then with for to of in on at by from into via using use run do please just that this it is are be after before when if so as your you my our also not no me will can should must reply write output return".split(" "));
-
 function supervisorAgentName(requested, task) {
     const ident = typeof requested === "string" ? requested.trim() : "";
-    if (/^[A-Za-z][A-Za-z0-9]{0,31}$/.test(ident) && !/^sub_/i.test(ident)) return ident.charAt(0).toUpperCase() + ident.slice(1);
+    if (/^[A-Za-z][A-Za-z0-9]{0,31}$/.test(ident) && !/^sub_/i.test(ident))
+        return ident.charAt(0).toUpperCase() + ident.slice(1);
     const source = ident || String(task || "");
     const tokens = source.split(/[^A-Za-z0-9]+/).filter(token => token && !/^\d+$/.test(token) && !NAME_STOP_WORDS.has(token.toLowerCase()));
     const preferred = tokens.filter(token => token.length >= 3);
@@ -521,14 +551,13 @@ function supervisorAgentName(requested, task) {
     const name = chosen.map(token => token.charAt(0).toUpperCase() + token.slice(1, 16).toLowerCase()).join("");
     return name || "RemoteJob";
 }
-
 function isTerminalStatus(status) {
     return typeof status === "string" && status !== "" && !["running", "queued", "pending", "starting"].includes(status);
 }
-
 function abortableSleep(ms, signal) {
     return new Promise(resolve => {
-        if (signal?.aborted) return resolve();
+        if (signal?.aborted)
+            return resolve();
         const timer = setTimeout(done, ms);
         function done() {
             clearTimeout(timer);
@@ -538,61 +567,58 @@ function abortableSleep(ms, signal) {
         signal?.addEventListener("abort", done, { once: true });
     });
 }
-
 function elapsedLabel(ms) {
     const s = Math.max(0, Math.floor(ms / 1000));
     return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s` : `${Math.floor(s / 3600)}h${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}m`;
 }
-
 function jobLabel(job) {
     return job.name ? `${job.name} (${job.jobId})` : job.jobId;
 }
-
 function oneLine(value, max = 160) {
     const text = String(value ?? "").replace(/\s+/g, " ").trim();
     return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
-
 function clipText(text, max) {
     return text.length > max ? `${text.slice(0, max)}\n... (${text.length - max} more chars)` : text;
 }
-
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
-
 function contentText(content) {
-    if (typeof content === "string") return content;
-    if (!Array.isArray(content)) return "";
+    if (typeof content === "string")
+        return content;
+    if (!Array.isArray(content))
+        return "";
     return content.filter(part => isRecord(part) && part.type === "text" && typeof part.text === "string").map(part => part.text).join("\n");
 }
-
 function compactValue(value, depth = 0) {
-    if (typeof value === "string") return value.length > ARG_MAX_CHARS ? `${value.slice(0, ARG_MAX_CHARS)}...` : value;
-    if (Array.isArray(value)) return depth >= 2 ? `[${value.length} items]` : value.slice(0, 20).map(item => compactValue(item, depth + 1));
+    if (typeof value === "string")
+        return value.length > ARG_MAX_CHARS ? `${value.slice(0, ARG_MAX_CHARS)}...` : value;
+    if (Array.isArray(value))
+        return depth >= 2 ? `[${value.length} items]` : value.slice(0, 20).map(item => compactValue(item, depth + 1));
     if (isRecord(value)) {
-        if (depth >= 2) return "{...}";
+        if (depth >= 2)
+            return "{...}";
         const out = {};
-        for (const [key, item] of Object.entries(value).slice(0, 30)) out[key] = compactValue(item, depth + 1);
+        for (const [key, item] of Object.entries(value).slice(0, 30))
+            out[key] = compactValue(item, depth + 1);
         return out;
     }
     return value;
 }
-
 function argsLine(args) {
-    if (!isRecord(args)) return "";
+    if (!isRecord(args))
+        return "";
     return oneLine(Object.entries(args).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" "), 120);
 }
-
 function lastTextLine(text) {
     const lines = String(text || "").split("\n").map(line => line.trim()).filter(Boolean);
     return lines.length ? oneLine(lines[lines.length - 1]) : "";
 }
-
 function effectiveThinking(value) {
     return typeof value === "string" && value && value !== "auto" ? value : "";
 }
-
 function compactMessage(message) {
-    if (!isRecord(message)) return undefined;
+    if (!isRecord(message))
+        return undefined;
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : Date.now();
     if (message.role === "user" || message.role === "developer") {
         const text = contentText(message.content).trim();
@@ -604,52 +630,68 @@ function compactMessage(message) {
             content: [{ type: "text", text: clipText(contentText(message.content), TOOL_RESULT_MAX_CHARS) }], timestamp,
         };
     }
-    if (message.role !== "assistant") return undefined;
+    if (message.role !== "assistant")
+        return undefined;
     const content = [];
     for (const part of Array.isArray(message.content) ? message.content : [{ type: "text", text: contentText(message.content) }]) {
-        if (!isRecord(part)) continue;
-        if (part.type === "text" && typeof part.text === "string" && part.text.trim()) content.push({ type: "text", text: clipText(part.text, MESSAGE_MAX_CHARS) });
-        else if (part.type === "toolCall" && typeof part.name === "string") content.push({ type: "toolCall", id: String(part.id || ""), name: part.name, arguments: compactValue(isRecord(part.arguments) ? part.arguments : {}) });
+        if (!isRecord(part))
+            continue;
+        if (part.type === "text" && typeof part.text === "string" && part.text.trim())
+            content.push({ type: "text", text: clipText(part.text, MESSAGE_MAX_CHARS) });
+        else if (part.type === "toolCall" && typeof part.name === "string")
+            content.push({ type: "toolCall", id: String(part.id || ""), name: part.name, arguments: compactValue(isRecord(part.arguments) ? part.arguments : {}) });
     }
     const errorMessage = typeof message.errorMessage === "string" ? oneLine(message.errorMessage, 500) : "";
-    if (content.length === 0 && !errorMessage) return undefined;
+    if (content.length === 0 && !errorMessage)
+        return undefined;
     const out = { role: "assistant", content, stopReason: typeof message.stopReason === "string" ? message.stopReason : "stop", timestamp };
-    for (const key of ["api", "provider", "model"]) if (typeof message[key] === "string") out[key] = message[key];
-    if (isRecord(message.usage)) out.usage = message.usage;
-    if (errorMessage) out.errorMessage = errorMessage;
+    for (const key of ["api", "provider", "model"])
+        if (typeof message[key] === "string")
+            out[key] = message[key];
+    if (isRecord(message.usage))
+        out.usage = message.usage;
+    if (errorMessage)
+        out.errorMessage = errorMessage;
     return out;
 }
-
 function messageDisplay(message) {
     const lines = [];
     if (message.role === "assistant") {
         for (const part of message.content) {
-            if (part.type === "text") lines.push(...part.text.split("\n"));
-            else lines.push(`* ${part.name}${argsLine(part.arguments) ? ` ${argsLine(part.arguments)}` : ""}`);
+            if (part.type === "text")
+                lines.push(...part.text.split("\n"));
+            else
+                lines.push(`* ${part.name}${argsLine(part.arguments) ? ` ${argsLine(part.arguments)}` : ""}`);
         }
-        if (message.errorMessage) lines.push(`! ${message.errorMessage}`);
-    } else if (message.role === "toolResult") {
+        if (message.errorMessage)
+            lines.push(`! ${message.errorMessage}`);
+    }
+    else if (message.role === "toolResult") {
         const body = contentText(message.content).split("\n").filter(line => line.trim());
         const shown = body.slice(0, 6).map(line => `    ${oneLine(line, 200)}`);
         lines.push(`  ${message.isError ? "error" : "result"} ${message.toolName}${body.length ? ":" : " (empty)"}`, ...shown);
-        if (body.length > shown.length) lines.push(`    (${body.length - shown.length} more lines)`);
-    } else {
-        for (const line of contentText(message.content).split("\n")) lines.push(`> ${line}`);
+        if (body.length > shown.length)
+            lines.push(`    (${body.length - shown.length} more lines)`);
+    }
+    else {
+        for (const line of contentText(message.content).split("\n"))
+            lines.push(`> ${line}`);
     }
     lines.push("");
     return lines;
 }
-
 function createJobFeed(jobId) {
     let inflight;
-    const feed = {
+    const initial = {
         jobId, cursor: 0, generation: 0, base: 0, bytes: 0, chunks: [], cache: undefined, display: [], liveText: "", seq: 0,
         status: "running", streamClosed: false, hasMore: false, captureError: "", missing: "", noLog: false,
         model: "", thinking: "", activity: "running", progress: "", messages: [],
     };
+    const feed = initial;
     const show = lines => {
         feed.display.push(...lines);
-        if (feed.display.length > DISPLAY_MAX_LINES) feed.display.splice(0, feed.display.length - DISPLAY_MAX_LINES);
+        if (feed.display.length > DISPLAY_MAX_LINES)
+            feed.display.splice(0, feed.display.length - DISPLAY_MAX_LINES);
     };
     const append = (type, fields, timestamp = Date.now()) => {
         const line = `${JSON.stringify({ type, id: `${jobId}:${feed.generation}:${feed.seq++}`, parentId: null, timestamp: new Date(timestamp).toISOString(), ...fields })}\n`;
@@ -658,14 +700,16 @@ function createJobFeed(jobId) {
         feed.cache = undefined;
     };
     const observeModel = model => {
-        if (!model || model === feed.model) return;
+        if (!model || model === feed.model)
+            return;
         feed.model = model;
         append("model_change", { model });
         show([`[model ${model}]`]);
     };
     const observeThinking = level => {
         const value = effectiveThinking(level);
-        if (!value || value === feed.thinking) return;
+        if (!value || value === feed.thinking)
+            return;
         feed.thinking = value;
         show([`[thinking ${value}]`]);
     };
@@ -680,68 +724,92 @@ function createJobFeed(jobId) {
                 feed.activity = "running";
                 break;
             case "agent_end":
-                if (event.isTerminal !== false) feed.activity = "idle";
+                if (event.isTerminal !== false)
+                    feed.activity = "idle";
                 feed.liveText = "";
                 break;
             case "message_start":
-                if (isRecord(event.message) && event.message.role === "assistant") feed.liveText = "";
+                if (isRecord(event.message) && event.message.role === "assistant")
+                    feed.liveText = "";
                 break;
             case "message_update": {
                 const update = event.assistantMessageEvent;
-                if (isRecord(update) && update.type === "text_delta" && typeof update.delta === "string") feed.liveText = (feed.liveText + update.delta).slice(-LIVE_TEXT_MAX);
-                else if (isRecord(event.message) && event.message.role === "assistant") feed.liveText = contentText(event.message.content).slice(-LIVE_TEXT_MAX);
-                else break;
+                if (isRecord(update) && update.type === "text_delta" && typeof update.delta === "string")
+                    feed.liveText = (feed.liveText + update.delta).slice(-LIVE_TEXT_MAX);
+                else if (isRecord(event.message) && event.message.role === "assistant")
+                    feed.liveText = contentText(event.message.content).slice(-LIVE_TEXT_MAX);
+                else
+                    break;
                 const line = lastTextLine(feed.liveText);
-                if (line) feed.progress = line;
+                if (line)
+                    feed.progress = line;
                 break;
             }
             case "message_end": {
                 const message = compactMessage(event.message);
-                if (!message) break;
+                if (!message)
+                    break;
                 if (message.role === "assistant") {
                     feed.liveText = "";
-                    if (message.provider && message.model) observeModel(`${message.provider}/${message.model}`);
+                    if ("provider" in message && message.provider && message.model)
+                        observeModel(`${message.provider}/${message.model}`);
                     const line = lastTextLine(contentText(message.content));
-                    if (line) feed.progress = line;
+                    if (line)
+                        feed.progress = line;
                 }
-                if (message.role !== "developer") feed.messages.push(message);
+                if (message.role !== "developer")
+                    feed.messages.push(message);
                 append("message", { message }, message.timestamp);
                 show(messageDisplay(message));
                 break;
             }
             case "tool_execution_start":
-                if (typeof event.toolName === "string") feed.progress = oneLine(`tool ${event.toolName} ${argsLine(event.args)}`);
+                if (typeof event.toolName === "string")
+                    feed.progress = oneLine(`tool ${event.toolName} ${argsLine(event.args)}`);
                 break;
             case "model_changed":
-                if (isRecord(event.model) && typeof event.model.provider === "string" && typeof event.model.id === "string") observeModel(`${event.model.provider}/${event.model.id}`);
+                if (isRecord(event.model) && typeof event.model.provider === "string" && typeof event.model.id === "string")
+                    observeModel(`${event.model.provider}/${event.model.id}`);
                 break;
             case "thinking_level_changed":
                 observeThinking(event.resolved ?? event.thinkingLevel);
                 break;
         }
     };
-    const pumpPages = async signal => {
+    const pumpPages = async (signal) => {
         for (let pages = 0; pages < PUMP_MAX_PAGES; pages++) {
             const res = await callSupervisorTool(resolveEndpoint(), "events", { job_id: jobId, after: feed.cursor, limit: EVENTS_PAGE_LIMIT }, { signal, timeoutMs: 30000 });
             if (!res.ok) {
-                if (/not found|unknown job|no such job/i.test(res.error)) feed.missing = res.error;
-                else if (/no RPC event log/i.test(res.error)) feed.noLog = true;
-                else throw new Error(res.error);
+                if (/not found|unknown job|no such job/i.test(res.error))
+                    feed.missing = res.error;
+                else if (/no RPC event log/i.test(res.error))
+                    feed.noLog = true;
+                else
+                    throw new Error(res.error);
                 return;
             }
             const page = parseRecord(res.text);
-            if (!page || !Number.isSafeInteger(page.next_cursor) || !Array.isArray(page.events)) throw new Error("Supervisor returned an invalid event page");
-            if (page.reset === true) reset();
-            else if (page.from_cursor !== feed.cursor) throw new Error("Supervisor returned an event page for a different cursor");
-            for (const row of page.events) if (isRecord(row) && isRecord(row.event)) project(row.event);
+            if (!page || !Number.isSafeInteger(page.next_cursor) || !Array.isArray(page.events))
+                throw new Error("Supervisor returned an invalid event page");
+            if (page.reset === true)
+                reset();
+            else if (page.from_cursor !== feed.cursor)
+                throw new Error("Supervisor returned an event page for a different cursor");
+            for (const row of page.events)
+                if (isRecord(row) && isRecord(row.event))
+                    project(row.event);
             feed.cursor = page.next_cursor;
-            if (typeof page.status === "string") feed.status = page.status;
+            if (typeof page.status === "string")
+                feed.status = page.status;
             feed.streamClosed = page.stream_closed === true;
             feed.hasMore = page.has_more === true;
             feed.captureError = typeof page.capture_error === "string" ? page.capture_error : "";
-            if (!feed.model && typeof page.model_resolved === "string") observeModel(page.model_resolved);
-            if (typeof page.thinking === "string") observeThinking(page.thinking);
-            if (!feed.hasMore) return;
+            if (!feed.model && typeof page.model_resolved === "string")
+                observeModel(page.model_resolved);
+            if (typeof page.thinking === "string")
+                observeThinking(page.thinking);
+            if (!feed.hasMore)
+                return;
         }
     };
     feed.pump = signal => {
@@ -749,11 +817,13 @@ function createJobFeed(jobId) {
         return inflight;
     };
     feed.drained = () => isTerminalStatus(feed.status) && feed.streamClosed && !feed.hasMore;
-    feed.readTranscript = async fromByte => {
+    feed.readTranscript = async (fromByte) => {
         try {
             await feed.pump();
-        } catch { }
-        if (feed.missing && feed.bytes === 0) return { text: "", newSize: feed.base, error: `The Supervisor no longer knows job ${jobId}: ${feed.missing}` };
+        }
+        catch { }
+        if (feed.missing && feed.bytes === 0)
+            return { text: "", newSize: feed.base, error: `The Supervisor no longer knows job ${jobId}: ${feed.missing}` };
         const start = Number.isSafeInteger(fromByte) && fromByte >= 0 ? fromByte : 0;
         const newSize = feed.base + feed.bytes;
         const reset = start < feed.base || start > newSize;
@@ -764,11 +834,8 @@ function createJobFeed(jobId) {
     feed.view = () => (feed.liveText.trim() ? [...feed.display, ...feed.liveText.split("\n")] : feed.display);
     return feed;
 }
-
 const MECHANISMS = { external: "external agent", agent: "extension agent", hook: "async job hook", job: "extension job", fallback: "fallback poller" };
-
 const completionStatus = status => (status === "done" ? "done" : /^cancel/.test(String(status)) ? "cancelled" : "failed");
-
 function createJobTracker(pi) {
     let ctx;
     let timer;
@@ -779,13 +846,11 @@ function createJobTracker(pi) {
     const feeds = new Map();
     const settled = new Set();
     const waves = new Map();
-
     const mode = () => (typeof ctx?.agents?.registerExternal === "function" ? "external"
         : typeof ctx?.startAgent === "function" ? "agent"
-        : typeof ctx?.asyncJobs?.register === "function" ? "hook"
-        : typeof ctx?.startAsyncJob === "function" ? "job"
-        : "fallback");
-
+            : typeof ctx?.asyncJobs?.register === "function" ? "hook"
+                : typeof ctx?.startAsyncJob === "function" ? "job"
+                    : "fallback");
     const feedFor = jobId => {
         let feed = feeds.get(jobId);
         if (!feed) {
@@ -794,13 +859,12 @@ function createJobTracker(pi) {
         }
         return feed;
     };
-
     const append = (state, job, extra = {}) => {
         try {
             pi.appendEntry(JOB_ENTRY_TYPE, { state, jobId: job.jobId, name: job.name, machine: job.machine, startedAt: job.startedAt, ...(job.wave ? { wave: job.wave } : {}), ...extra });
-        } catch { }
+        }
+        catch { }
     };
-
     const progressLine = job => {
         const feed = feeds.get(job.jobId);
         const state = feed?.activity === "idle" ? "idle" : feed?.status || "running";
@@ -808,38 +872,40 @@ function createJobTracker(pi) {
         const thinking = feed?.thinking || job.thinking;
         return `${state}, ${elapsedLabel(Date.now() - job.startedAt)}${model ? `, ${model}${thinking ? `:${thinking}` : ""}` : ""}${feed?.progress ? `: ${feed.progress}` : ""}`;
     };
-
     const renderWidget = () => {
-        if (!ctx?.hasUI || typeof ctx.ui?.setWidget !== "function") return;
+        if (!ctx?.hasUI || typeof ctx.ui?.setWidget !== "function")
+            return;
         const shown = [...jobs.values()].filter(job => job.tracking === "fallback");
         if (shown.length === 0) {
-            if (widgetShown) ctx.ui.setWidget(WIDGET_KEY, undefined);
+            if (widgetShown)
+                ctx.ui.setWidget(WIDGET_KEY, undefined);
             widgetShown = false;
             return;
         }
         widgetShown = true;
         ctx.ui.setWidget(WIDGET_KEY, [`Remote jobs running: ${shown.length}`, ...shown.map(job => oneLine(`  ${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}, ${progressLine(job)}`, 240))]);
     };
-
     const stopTimerIfIdle = () => {
-        if (timer === undefined || [...jobs.values()].some(job => job.tracking === "external" || job.tracking === "fallback")) return;
+        if (timer === undefined || [...jobs.values()].some(job => job.tracking === "external" || job.tracking === "fallback"))
+            return;
         ctx?.clearTimer?.(timer);
         timer = undefined;
     };
-
     const settle = (job, status) => {
-        if (settled.has(job.jobId)) return false;
+        if (settled.has(job.jobId))
+            return false;
         settled.add(job.jobId);
         jobs.delete(job.jobId);
         job.finalStatus = status;
-        if (!job.waveGroup) append("settled", job, { status, cursor: feeds.get(job.jobId)?.cursor ?? 0 });
+        if (!job.waveGroup)
+            append("settled", job, { status, cursor: feeds.get(job.jobId)?.cursor ?? 0 });
         renderWidget();
         stopTimerIfIdle();
         return true;
     };
-
     const joinWave = job => {
-        if (!job.wave || job.waveGroup) return;
+        if (!job.wave || job.waveGroup)
+            return;
         let group = waves.get(job.wave);
         if (!group) {
             group = { name: job.wave, members: [] };
@@ -848,16 +914,15 @@ function createJobTracker(pi) {
         group.members.push(job);
         job.waveGroup = group;
     };
-
     const sendResults = items => {
-        if (items.length === 0) return;
+        if (items.length === 0)
+            return;
         const [first] = items;
         const details = items.length === 1
             ? { jobId: first.job.jobId, name: first.job.name, machine: first.job.machine, status: first.status }
             : { wave: first.job.wave, jobs: items.map(({ job, status }) => ({ jobId: job.jobId, name: job.name, machine: job.machine, status })) };
         pi.sendMessage({ customType: RESULT_MESSAGE_TYPE, content: items.map(item => item.text).join("\n\n"), display: true, details }, { deliverAs: "followUp", triggerTurn: true });
     };
-
     const emit = (job, delivery) => {
         if (delivery?.release) {
             delivery.release();
@@ -866,31 +931,34 @@ function createJobTracker(pi) {
         if (delivery?.complete) {
             try {
                 job.handle.complete(delivery.complete);
-            } catch { }
+            }
+            catch { }
             return undefined;
         }
         return delivery ? { job, text: delivery.text, status: delivery.status } : undefined;
     };
-
     const hand = (job, delivery) => {
         const group = job.waveGroup;
         if (!group) {
             const item = emit(job, delivery);
-            if (item) sendResults([item]);
+            if (item)
+                sendResults([item]);
             return;
         }
         job.waveHeld = { delivery };
-        if (group.members.some(member => !member.waveHeld)) return;
-        if (waves.get(group.name) === group) waves.delete(group.name);
+        if (group.members.some(member => !member.waveHeld))
+            return;
+        if (waves.get(group.name) === group)
+            waves.delete(group.name);
         const items = [];
         for (const member of group.members) {
             append("settled", member, { status: member.finalStatus, cursor: feeds.get(member.jobId)?.cursor ?? 0 });
             const item = emit(member, member.waveHeld.delivery);
-            if (item) items.push(item);
+            if (item)
+                items.push(item);
         }
         sendResults(items);
     };
-
     const finalReport = async (job, status, signal) => {
         const res = await callSupervisorTool(resolveEndpoint(), "result", { job_id: job.jobId, max_chars: RESULT_MAX_CHARS }, { signal, timeoutMs: 30000 });
         const payload = res.ok ? parseRecord(res.text) : undefined;
@@ -898,81 +966,91 @@ function createJobTracker(pi) {
         const machine = payload?.machine || job.machine;
         const model = payload?.model_resolved || payload?.model;
         const head = `Remote job ${jobLabel(job)} ended: ${finalStatus}${machine ? ` on ${machine}` : ""}${model ? `, model ${model}` : ""}.`;
-        if (!res.ok) return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.` };
+        if (!res.ok)
+            return { status: finalStatus, text: `${head}\nThe result could not be read (${res.error}); use remote op result with to ${job.jobId}.` };
         const report = typeof payload?.report === "string" && payload.report.trim() ? payload.report.trim() : res.text.trim() || "(no report)";
         return { status: finalStatus, text: `${head}\n\n${report}${payload?.truncated ? `\n\n(report truncated; remote op result with to ${job.jobId} reads it again)` : ""}` };
     };
-
     const readStatus = async (job, signal) => {
         const res = await callSupervisorTool(resolveEndpoint(), "status", { job_id: job.jobId }, { signal, timeoutMs: 30000 });
-        if (!res.ok) return { error: res.error, missing: /not found|unknown job|no such job/i.test(res.error) };
+        if (!res.ok)
+            return { error: res.error, missing: /not found|unknown job|no such job/i.test(res.error) };
         const payload = parseRecord(res.text);
-        if (!payload) return { error: "unreadable status" };
+        if (!payload)
+            return { error: "unreadable status" };
         return { payload };
     };
-
     const observe = async (job, signal) => {
         const feed = feedFor(job.jobId);
         try {
             await feed.pump(signal);
-        } catch {
+        }
+        catch {
             return undefined;
         }
-        if (feed.missing) return { status: "lost", text: `Remote job ${jobLabel(job)} is no longer known to the Supervisor: ${feed.missing}` };
+        if (feed.missing)
+            return { status: "lost", text: `Remote job ${jobLabel(job)} is no longer known to the Supervisor: ${feed.missing}` };
         if (feed.captureError) {
             const outcome = await finalReport(job, "error", signal);
             return { status: "error", failed: true, text: `${outcome.text}\n\nThe Supervisor lost the job's event stream: ${feed.captureError}` };
         }
         if (feed.noLog) {
             const state = await readStatus(job, signal);
-            if (state.missing) return { status: "lost", text: `Remote job ${jobLabel(job)} is no longer known to the Supervisor: ${state.error}` };
+            if (state.missing)
+                return { status: "lost", text: `Remote job ${jobLabel(job)} is no longer known to the Supervisor: ${state.error}` };
             if (state.payload) {
                 feed.status = state.payload.status || feed.status;
-                if (typeof state.payload.last_tool === "string" && state.payload.last_tool) feed.progress = `tool ${state.payload.last_tool}`;
-                if (isTerminalStatus(state.payload.status)) return finalReport(job, state.payload.status, signal);
+                if (typeof state.payload.last_tool === "string" && state.payload.last_tool)
+                    feed.progress = `tool ${state.payload.last_tool}`;
+                if (isTerminalStatus(state.payload.status))
+                    return finalReport(job, state.payload.status, signal);
             }
             return undefined;
         }
         return feed.drained() ? finalReport(job, feed.status, signal) : undefined;
     };
-
     const release = async (job, status, signal) => {
-        if (!settle(job, status)) return;
+        if (!settle(job, status))
+            return;
         const { promise, resolve } = Promise.withResolvers();
         signal.addEventListener("abort", resolve, { once: true });
         hand(job, { release: resolve });
         await promise;
     };
-
     const abandon = async (job, isShutdown) => {
-        if (isShutdown?.()) return `Remote job ${jobLabel(job)} keeps running; this session ended.`;
+        if (isShutdown?.())
+            return `Remote job ${jobLabel(job)} keeps running; this session ended.`;
         await callSupervisorTool(resolveEndpoint(), "cancel", { job_id: job.jobId }, { timeoutMs: 15000 });
-        if (settle(job, "canceled")) hand(job, undefined);
+        if (settle(job, "canceled"))
+            hand(job, undefined);
         return `Remote job ${jobLabel(job)} canceled.`;
     };
-
     const runHookJob = job => async ({ signal, isShutdown, reportProgress }) => {
         for (;;) {
-            if (signal.aborted) return abandon(job, isShutdown);
+            if (signal.aborted)
+                return abandon(job, isShutdown);
             const outcome = await observe(job, signal);
-            if (signal.aborted) continue;
+            if (signal.aborted)
+                continue;
             if (outcome) {
                 await release(job, outcome.status, signal);
-                if (outcome.failed) throw new Error(outcome.text);
+                if (outcome.failed)
+                    throw new Error(outcome.text);
                 return outcome.text;
             }
             try {
                 await reportProgress(progressLine(job));
-            } catch { }
+            }
+            catch { }
             await abortableSleep(HOOK_POLL_MS, signal);
         }
     };
-
     const runAgent = job => async ({ signal, isShutdown, append: record, setActivity }) => {
         let recorded = 0;
         let activity = "";
         for (;;) {
-            if (signal.aborted) return abandon(job, isShutdown);
+            if (signal.aborted)
+                return abandon(job, isShutdown);
             const outcome = await observe(job, signal);
             const feed = feedFor(job.jobId);
             if (feed.messages.length > recorded) {
@@ -980,12 +1058,15 @@ function createJobTracker(pi) {
                 recorded = feed.messages.length;
                 try {
                     record(batch);
-                } catch { }
+                }
+                catch { }
             }
-            if (signal.aborted) continue;
+            if (signal.aborted)
+                continue;
             if (outcome) {
                 await release(job, outcome.status, signal);
-                if (outcome.failed || completionStatus(outcome.status) !== "done") throw new Error(outcome.text);
+                if (outcome.failed || completionStatus(outcome.status) !== "done")
+                    throw new Error(outcome.text);
                 return outcome.text;
             }
             const line = feed.progress || feed.activity;
@@ -993,82 +1074,91 @@ function createJobTracker(pi) {
                 activity = line;
                 try {
                     setActivity(line);
-                } catch { }
+                }
+                catch { }
             }
             await abortableSleep(HOOK_POLL_MS, signal);
         }
     };
-
     const deliver = (job, text, status) => {
-        if (!settle(job, status)) return;
+        if (!settle(job, status))
+            return;
         hand(job, { text, status });
     };
-
-    const tickExternal = async job => {
+    const tickExternal = async (job) => {
         const outcome = await observe(job);
         const feed = feedFor(job.jobId);
         const patch = { status: feed.activity === "idle" ? "idle" : "running" };
-        if (feed.progress) patch.progress = feed.progress;
-        if (feed.model) patch.model = feed.model;
-        if (feed.thinking) patch.thinking = feed.thinking;
+        if (feed.progress)
+            patch.progress = feed.progress;
+        if (feed.model)
+            patch.model = feed.model;
+        if (feed.thinking)
+            patch.thinking = feed.thinking;
         const signature = JSON.stringify(patch);
         if (signature !== job.lastPatch) {
             job.lastPatch = signature;
             try {
                 job.handle.update(patch);
-            } catch { }
+            }
+            catch { }
         }
-        if (!outcome || !settle(job, outcome.status)) return;
+        if (!outcome || !settle(job, outcome.status))
+            return;
         hand(job, { complete: { status: outcome.failed ? "failed" : completionStatus(outcome.status), text: outcome.text } });
     };
-
     const pumpAll = async () => {
-        if (pumping) return;
+        if (pumping)
+            return;
         pumping = true;
         try {
             for (const job of [...jobs.values()]) {
-                if (!jobs.has(job.jobId)) continue;
+                if (!jobs.has(job.jobId))
+                    continue;
                 try {
-                    if (job.tracking === "external") await tickExternal(job);
+                    if (job.tracking === "external")
+                        await tickExternal(job);
                     else if (job.tracking === "fallback") {
                         const outcome = await observe(job);
-                        if (outcome) deliver(job, outcome.text, outcome.status);
+                        if (outcome)
+                            deliver(job, outcome.text, outcome.status);
                     }
-                } catch { }
+                }
+                catch { }
             }
-        } finally {
+        }
+        finally {
             pumping = false;
             renderWidget();
         }
     };
-
     const ensureTimer = () => {
-        if (timer === undefined) timer = ctx.setInterval(() => void pumpAll(), PUMP_MS);
+        if (timer === undefined)
+            timer = ctx.setInterval(() => void pumpAll(), PUMP_MS);
         void pumpAll();
     };
-
     const steerJob = async (job, text, steerMode) => {
         const tool = steerMode === "follow_up" ? "message" : "steer";
         const sessionId = ctx?.sessionManager?.getSessionId?.();
         const args = { job_id: job.jobId, text, mode: steerMode === "follow_up" ? "follow_up" : "steer" };
-        if (sessionId) args.sender_session_id = sessionId;
+        if (sessionId)
+            args.sender_session_id = sessionId;
         const res = await callSupervisorTool(resolveEndpoint(), tool, args, { timeoutMs: 30000 });
-        if (!res.ok) throw new Error(`Supervisor ${tool} failed: ${res.error}`);
+        if (!res.ok)
+            throw new Error(`Supervisor ${tool} failed: ${res.error}`);
         return parseRecord(res.text) ?? {};
     };
-
-    const cancelJob = async job => {
+    const cancelJob = async (job) => {
         const res = await callSupervisorTool(resolveEndpoint(), "cancel", { job_id: job.jobId }, { timeoutMs: 15000 });
-        if (!res.ok) throw new Error(`Supervisor cancel failed: ${res.error}`);
+        if (!res.ok)
+            throw new Error(`Supervisor cancel failed: ${res.error}`);
     };
-
     const pollJob = job => {
         job.tracking = "fallback";
         joinWave(job);
         ensureTimer();
         renderWidget();
     };
-
     const agentSpec = first => {
         let job = first;
         const relay = ({ from, text, operator }) => (operator ? text : `${from}: ${text}`);
@@ -1077,14 +1167,16 @@ function createJobTracker(pi) {
             agent: "supervisor",
             description: `Remote job ${first.jobId}${first.machine ? ` on ${first.machine}` : ""}`,
             recordOperatorMessages: false,
-            onMessage: async message => {
-                if (settled.has(job.jobId)) throw new Error(`Remote job ${jobLabel(job)} has ended; message it again once this turn ends to continue its session.`);
+            onMessage: async (message) => {
+                if (settled.has(job.jobId))
+                    throw new Error(`Remote job ${jobLabel(job)} has ended; message it again once this turn ends to continue its session.`);
                 await steerJob(job, relay(message), "steer");
             },
             onFollowUp: async (message, turn) => {
                 const receipt = await steerJob(job, relay(message), "follow_up");
                 const nextId = typeof receipt.job_id === "string" ? receipt.job_id : "";
-                if (!nextId.startsWith("sub_") || nextId === job.jobId) throw new Error(`The Supervisor did not continue ${jobLabel(job)}: ${JSON.stringify(receipt)}`);
+                if (!nextId.startsWith("sub_") || nextId === job.jobId)
+                    throw new Error(`The Supervisor did not continue ${jobLabel(job)}: ${JSON.stringify(receipt)}`);
                 job = { jobId: nextId, name: first.name, machine: first.machine, model: first.model, thinking: first.thinking, startedAt: Date.now(), agentId: first.agentId, tracking: "agent" };
                 known.set(job.jobId, job);
                 jobs.set(job.jobId, job);
@@ -1092,29 +1184,33 @@ function createJobTracker(pi) {
                 return runAgent(job)(turn);
             },
         };
-        if (first.model) spec.model = first.model;
+        if (first.model)
+            spec.model = first.model;
         return spec;
     };
-
-    const startAgentJob = async job => {
+    const startAgentJob = async (job) => {
         try {
             job.agentId = (await ctx.startAgent(agentSpec(job), runAgent(job))).id;
-        } catch {
+        }
+        catch {
             pollJob(job);
         }
     };
-
     const follow = job => {
-        if (!ctx || settled.has(job.jobId) || jobs.has(job.jobId)) return;
+        if (!ctx || settled.has(job.jobId) || jobs.has(job.jobId))
+            return;
         known.set(job.jobId, job);
         jobs.set(job.jobId, job);
         const how = mode();
         if (how === "external") {
             try {
                 const execution = { backend: "supervisor", jobId: job.jobId };
-                if (job.machine) execution.machine = job.machine;
-                if (job.model) execution.model = job.model;
-                if (job.thinking) execution.thinking = job.thinking;
+                if (job.machine)
+                    execution.machine = job.machine;
+                if (job.model)
+                    execution.model = job.model;
+                if (job.thinking)
+                    execution.thinking = job.thinking;
                 const spec = {
                     label: job.name || job.jobId,
                     execution,
@@ -1122,51 +1218,58 @@ function createJobTracker(pi) {
                     steer: (text, steerMode) => steerJob(job, text, steerMode),
                     cancel: () => cancelJob(job),
                 };
-                if (job.wave) spec.deliveryGroup = job.wave;
+                if (job.wave)
+                    spec.deliveryGroup = job.wave;
                 job.handle = ctx.agents.registerExternal(spec);
                 job.agentId = job.handle.id;
                 job.tracking = "external";
                 joinWave(job);
                 ensureTimer();
                 return;
-            } catch { }
-        } else if (how === "agent") {
+            }
+            catch { }
+        }
+        else if (how === "agent") {
             job.tracking = "agent";
             joinWave(job);
             return startAgentJob(job);
-        } else if (how === "hook" || how === "job") {
+        }
+        else if (how === "hook" || how === "job") {
             try {
                 const options = { intent: `Remote job ${job.name || job.jobId}${job.machine ? ` on ${job.machine}` : ""}` };
                 job.tracking = how;
                 if (how === "hook") {
-                    if (job.wave) options.deliveryGroup = job.wave;
+                    if (job.wave)
+                        options.deliveryGroup = job.wave;
                     ctx.asyncJobs.register(`remote ${jobLabel(job)}`, runHookJob(job), options);
-                } else {
+                }
+                else {
                     joinWave(job);
                     ctx.startAsyncJob(`remote ${jobLabel(job)}`, runHookJob(job), options);
                 }
                 return;
-            } catch { }
+            }
+            catch { }
         }
         pollJob(job);
     };
-
     const find = ref => {
         const wanted = String(ref || "").trim();
-        if (!wanted) return undefined;
+        if (!wanted)
+            return undefined;
         const lower = wanted.toLowerCase();
         const matches = [...known.values()].filter(job => job.jobId === wanted || job.agentId === wanted || job.name?.toLowerCase() === lower);
         const job = matches.length > 0 ? matches[matches.length - 1] : wanted.startsWith("sub_") ? { jobId: wanted, startedAt: Date.now() } : undefined;
         return job ? { job, feed: feedFor(job.jobId) } : undefined;
     };
-
     return {
         mechanism: () => MECHANISMS[mode()],
         count: () => jobs.size,
         owns: jobId => jobs.has(jobId),
         find,
         list() {
-            if (known.size === 0) return "No remote jobs tracked in this session.";
+            if (known.size === 0)
+                return "No remote jobs tracked in this session.";
             const lines = [`Remote jobs in this session (tracking: ${MECHANISMS[mode()]}):`];
             for (const job of known.values()) {
                 const live = jobs.has(job.jobId);
@@ -1181,12 +1284,15 @@ function createJobTracker(pi) {
             let entries = [];
             try {
                 entries = ctx.sessionManager?.getEntries?.() ?? [];
-            } catch { }
+            }
+            catch { }
             const pending = new Map();
             for (const entry of entries) {
-                if (entry?.type !== "custom" || entry.customType !== JOB_ENTRY_TYPE || typeof entry.data?.jobId !== "string") continue;
+                if (entry?.type !== "custom" || entry.customType !== JOB_ENTRY_TYPE || typeof entry.data?.jobId !== "string")
+                    continue;
                 const data = entry.data;
-                if (data.state === "spawned") pending.set(data.jobId, data);
+                if (data.state === "spawned")
+                    pending.set(data.jobId, data);
                 else if (data.state === "settled") {
                     pending.delete(data.jobId);
                     settled.add(data.jobId);
@@ -1198,9 +1304,11 @@ function createJobTracker(pi) {
             }
         },
         stop() {
-            if (timer !== undefined) ctx?.clearTimer?.(timer);
+            if (timer !== undefined)
+                ctx?.clearTimer?.(timer);
             timer = undefined;
-            if (widgetShown && ctx?.hasUI) ctx.ui?.setWidget?.(WIDGET_KEY, undefined);
+            if (widgetShown && ctx?.hasUI)
+                ctx.ui?.setWidget?.(WIDGET_KEY, undefined);
             widgetShown = false;
             jobs.clear();
             known.clear();
@@ -1217,49 +1325,60 @@ function createJobTracker(pi) {
         },
         markRead(jobId, status) {
             const job = jobs.get(jobId);
-            if (job?.tracking === "fallback" && isTerminalStatus(status) && settle(job, status)) hand(job, undefined);
+            if (job?.tracking === "fallback" && isTerminalStatus(status) && settle(job, status))
+                hand(job, undefined);
         },
     };
 }
-
 function wrapRow(line, width) {
     const text = String(line).replace(/\t/g, "    ");
-    if (text.length <= width) return [text];
+    if (text.length <= width)
+        return [text];
     const rows = [];
-    for (let i = 0; i < text.length; i += width) rows.push(text.slice(i, i + width));
+    for (let i = 0; i < text.length; i += width)
+        rows.push(text.slice(i, i + width));
     return rows;
 }
-
 async function transcriptCommand(tracker, ref, ctx) {
-    if (!ref) return "Usage: /supervisor transcript <job id or name> (see /supervisor jobs)";
+    if (!ref)
+        return "Usage: /supervisor transcript <job id or name> (see /supervisor jobs)";
     const target = tracker.find(ref);
-    if (!target) return `No job in this session matches ${JSON.stringify(ref)}; /supervisor jobs lists them, or pass an exact sub_ id.`;
+    if (!target)
+        return `No job in this session matches ${JSON.stringify(ref)}; /supervisor jobs lists them, or pass an exact sub_ id.`;
     const { job, feed } = target;
     try {
         await feed.pump();
-    } catch (error) {
+    }
+    catch (error) {
         return `Reading the transcript of ${jobLabel(job)} failed: ${errorMessage(error)}`;
     }
-    if (feed.missing) return `The Supervisor no longer knows ${jobLabel(job)}: ${feed.missing}`;
-    if (feed.noLog) return `${jobLabel(job)} has no RPC event log, so there is no transcript to show.`;
+    if (feed.missing)
+        return `The Supervisor no longer knows ${jobLabel(job)}: ${feed.missing}`;
+    if (feed.noLog)
+        return `${jobLabel(job)} has no RPC event log, so there is no transcript to show.`;
     const header = () => `${jobLabel(job)}${job.machine ? ` on ${job.machine}` : ""}: ${feed.drained() ? feed.status : feed.activity === "idle" ? "idle" : "running"}${feed.model ? `, ${feed.model}${feed.thinking ? `:${feed.thinking}` : ""}` : ""}`;
-    if (!ctx.hasUI || typeof ctx.ui?.custom !== "function") return [`Transcript of ${header()}`, "", ...feed.view().slice(-TRANSCRIPT_TEXT_LINES)].join("\n");
+    if (!ctx.hasUI || typeof ctx.ui?.custom !== "function")
+        return [`Transcript of ${header()}`, "", ...feed.view().slice(-TRANSCRIPT_TEXT_LINES)].join("\n");
     await ctx.ui.custom((ui, _theme, _keybindings, done) => {
         let offset = 0;
         let height = 10;
         let closed = false;
         let refreshing = false;
         const timer = ctx.setInterval(async () => {
-            if (closed || refreshing || feed.drained()) return;
+            if (closed || refreshing || feed.drained())
+                return;
             refreshing = true;
             try {
                 await feed.pump();
-            } catch { }
+            }
+            catch { }
             refreshing = false;
-            if (!closed) ui.requestRender();
+            if (!closed)
+                ui.requestRender();
         }, TRANSCRIPT_POLL_MS);
         const close = () => {
-            if (closed) return;
+            if (closed)
+                return;
             closed = true;
             ctx.clearTimer(timer);
             done(undefined);
@@ -1272,19 +1391,28 @@ async function transcriptCommand(tracker, ref, ctx) {
                 offset = Math.min(offset, Math.max(0, body.length - height));
                 const end = body.length - offset;
                 const visible = body.slice(Math.max(0, end - height), end);
-                while (visible.length < height) visible.push("");
+                while (visible.length < height)
+                    visible.push("");
                 const position = offset > 0 ? `scrolled up ${offset} rows` : feed.drained() ? "ended" : "following live";
                 return [oneLine(header(), w), "-".repeat(Math.min(w, 80)), ...visible, "-".repeat(Math.min(w, 80)), oneLine(`${position}. q/Esc close, Up/Down/PgUp/PgDn scroll, End follow`, w)];
             },
             handleInput(data) {
-                if (data === "q" || data === "\x1b" || data === "\x03") return close();
-                if (data === "\x1b[A" || data === "k") offset++;
-                else if (data === "\x1b[B" || data === "j") offset = Math.max(0, offset - 1);
-                else if (data === "\x1b[5~") offset += height;
-                else if (data === "\x1b[6~") offset = Math.max(0, offset - height);
-                else if (data === "\x1b[F" || data === "\x1b[4~" || data === "G") offset = 0;
-                else if (data === "\x1b[H" || data === "\x1b[1~" || data === "g") offset = Number.MAX_SAFE_INTEGER;
-                else return;
+                if (data === "q" || data === "\x1b" || data === "\x03")
+                    return close();
+                if (data === "\x1b[A" || data === "k")
+                    offset++;
+                else if (data === "\x1b[B" || data === "j")
+                    offset = Math.max(0, offset - 1);
+                else if (data === "\x1b[5~")
+                    offset += height;
+                else if (data === "\x1b[6~")
+                    offset = Math.max(0, offset - height);
+                else if (data === "\x1b[F" || data === "\x1b[4~" || data === "G")
+                    offset = 0;
+                else if (data === "\x1b[H" || data === "\x1b[1~" || data === "g")
+                    offset = Number.MAX_SAFE_INTEGER;
+                else
+                    return;
                 ui.requestRender();
             },
             dispose() {
@@ -1295,7 +1423,6 @@ async function transcriptCommand(tracker, ref, ctx) {
     }, { overlay: true, fullscreen: true });
     return undefined;
 }
-
 const REMOTE_DESCRIPTION = [
     "Discover configured Supervisor hosts, spawn and steer jobs on them, reach registered agent sessions, and read saved conversations. Spawned jobs become tracked children of this session. Prefer `task` for local work; `remote` is for work that must run on another machine or outlive this process. OMP is the default; use a Grok webhook peer only when the user explicitly picks Grok.",
     "",
@@ -1317,7 +1444,6 @@ const REMOTE_DESCRIPTION = [
     "- A spawn receipt is not completion; results auto-deliver. NEVER poll `status`/`result`: the spawn receipt says whether to end your turn or call `wait`.",
     "- Steering a finished job fails: `status` first, or `schedule` a follow-up. Destination `cwd`/`model` resolve on the destination.",
 ].join("\n");
-
 function createRemoteTool(pi, tracker, identity) {
     const { Type } = pi.typebox;
     const ops = ["spawn", "status", "result", "cancel", "steer", "message", "schedule", "extend", "events", "jobs", "machines", "models", "list", "agent", "prompt", "sessions", "session", "link"];
@@ -1358,29 +1484,28 @@ function createRemoteTool(pi, tracker, identity) {
         parents: Type.Optional(Type.Array(Type.String(), { description: "spawn/link: root session ids to link into this job so they also receive its result and may steer/cancel; link adds them to an existing job (owner ack identity proves the caller)" })),
         secondaryParents: Type.Optional(Type.Array(Type.String(), { description: "spawn: alias of parents; secondary_parents arg on the Supervisor run" })),
     });
-
     const fail = (text, details) => ({ content: [{ type: "text", text }], details, isError: true });
-
     const call = async (name, args, params, signal, jobId) => {
         const details = { op: params.op, ...(jobId ? { jobId } : {}) };
         const waitMs = typeof args.wait_seconds === "number" ? args.wait_seconds * 1000 : 0;
         const res = await callSupervisorTool(resolveEndpoint(), name, args, { signal, timeoutMs: name === "models" ? 120000 : 30000 + waitMs });
-        if (!res.ok) return fail(`Supervisor ${name} failed: ${res.error}.`, details);
-        if (!res.text) return fail("Supervisor returned no result.", details);
+        if (!res.ok)
+            return fail(`Supervisor ${name} failed: ${res.error}.`, details);
+        if (!res.text)
+            return fail("Supervisor returned no result.", details);
         const payload = parseRecord(res.text);
-        if (jobId && payload) tracker.markRead(jobId, payload.status);
+        if (jobId && payload)
+            tracker.markRead(jobId, payload.status);
         if (params.op === "result" && payload && typeof payload.report === "string") {
             const { report, ...rest } = payload;
             return { content: [{ type: "text", text: `${JSON.stringify(rest)}\n\nreport:\n${report}` }], details: { ...details, status: payload.status, payload: rest } };
         }
         return { content: [{ type: "text", text: res.text }], details: { ...details, ...(payload ? { status: payload.status, payload } : {}) } };
     };
-
     const callerSource = ctx => {
         const from = identity().agentId || ctx.agent?.id || "omp";
         return { from, source: { kind: "agent", from, route: "omp" } };
     };
-
     return {
         name: "remote",
         label: "Remote",
@@ -1392,26 +1517,36 @@ function createRemoteTool(pi, tracker, identity) {
             const op = params.op;
             const pick = (pairs) => {
                 const args = {};
-                for (const [key, value] of pairs) if (value !== undefined && value !== "") args[key] = value;
+                for (const [key, value] of pairs)
+                    if (value !== undefined && value !== "")
+                        args[key] = value;
                 return args;
             };
-            if (op === "machines") return call("machines", pick([["machine", params.machine], ["inventory", params.inventory], ["query", params.query], ["limit", params.limit]]), params, signal);
-            if (op === "models") return call("models", pick([["machine", params.machine], ["query", params.query], ["limit", params.limit]]), params, signal);
-            if (op === "jobs") return call("jobs", pick([["limit", params.limit], ["offset", params.offset]]), params, signal);
-            if (op === "sessions") return call("sessions", pick([["query", params.query], ["cwd", params.cwd], ["limit", params.limit]]), params, signal);
+            if (op === "machines")
+                return call("machines", pick([["machine", params.machine], ["inventory", params.inventory], ["query", params.query], ["limit", params.limit]]), params, signal);
+            if (op === "models")
+                return call("models", pick([["machine", params.machine], ["query", params.query], ["limit", params.limit]]), params, signal);
+            if (op === "jobs")
+                return call("jobs", pick([["limit", params.limit], ["offset", params.offset]]), params, signal);
+            if (op === "sessions")
+                return call("sessions", pick([["query", params.query], ["cwd", params.cwd], ["limit", params.limit]]), params, signal);
             if (op === "session") {
                 const sessionId = params.sessionId?.trim();
-                if (!sessionId) return fail("session requires the saved conversation id in sessionId.", { op });
+                if (!sessionId)
+                    return fail("session requires the saved conversation id in sessionId.", { op });
                 return call("session", pick([["session_id", sessionId], ["max_chars", RESULT_MAX_CHARS], ["machine", params.machine], ["max_messages", params.limit]]), params, signal);
             }
             if (op === "spawn") {
                 const task = params.message?.trim();
-                if (!task) return fail("spawn requires the task in message.", { op });
+                if (!task)
+                    return fail("spawn requires the task in message.", { op });
                 const parentSessionId = ctx?.sessionManager?.getSessionId?.() || "";
-                if (!parentSessionId) return fail("Supervisor spawn requires a live parent session; no job was launched.", { op });
+                if (!parentSessionId)
+                    return fail("Supervisor spawn requires a live parent session; no job was launched.", { op });
                 try {
                     await ctx.sessionManager.ensureOnDisk?.();
-                } catch { }
+                }
+                catch { }
                 const name = supervisorAgentName(params.name, task);
                 const args = pick([
                     ["prompt", task], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["title", name],
@@ -1421,10 +1556,12 @@ function createRemoteTool(pi, tracker, identity) {
                     ["secondary_parents", params.parents ?? params.secondaryParents], ["options", params.options],
                 ]);
                 const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: 60000 });
-                if (!res.ok) return fail(`Supervisor run failed: ${res.error}. Inspect the roster (op jobs) before retrying a spawn.`, { op });
+                if (!res.ok)
+                    return fail(`Supervisor run failed: ${res.error}. Inspect the roster (op jobs) before retrying a spawn.`, { op });
                 const receipt = parseRecord(res.text) ?? {};
                 const jobId = typeof receipt.job_id === "string" ? receipt.job_id : "";
-                if (!jobId.startsWith("sub_")) return fail(`Supervisor returned no job id: ${res.text}. Inspect the roster before retrying.`, { op });
+                if (!jobId.startsWith("sub_"))
+                    return fail(`Supervisor returned no job id: ${res.text}. Inspect the roster before retrying.`, { op });
                 const machine = typeof receipt.machine === "string" && receipt.machine ? receipt.machine : params.machine;
                 const model = receipt.model_resolved || receipt.model || params.model;
                 const thinking = receipt.thinking || params.thinking;
@@ -1444,14 +1581,19 @@ function createRemoteTool(pi, tracker, identity) {
             }
             if (op === "agent" || op === "prompt") {
                 const agentId = params.to?.trim();
-                if (!agentId) return fail(`${op} requires the agent id from list in to.`, { op });
-                if (op === "agent") return call("agent", pick([["agent_id", agentId], ["include_queue", params.includeQueue === true ? true : undefined], ["include_history", params.includeHistory === true ? true : undefined]]), params, signal);
-                if (agentId.startsWith("sub_")) return fail("prompt addresses registered agents; use steer or message for a sub_ job.", { op });
+                if (!agentId)
+                    return fail(`${op} requires the agent id from list in to.`, { op });
+                if (op === "agent")
+                    return call("agent", pick([["agent_id", agentId], ["include_queue", params.includeQueue === true ? true : undefined], ["include_history", params.includeHistory === true ? true : undefined]]), params, signal);
+                if (agentId.startsWith("sub_"))
+                    return fail("prompt addresses registered agents; use steer or message for a sub_ job.", { op });
                 const text = params.message?.trim();
-                if (!text) return fail("prompt requires the prompt text in message.", { op });
+                if (!text)
+                    return fail("prompt requires the prompt text in message.", { op });
                 const { from, source } = callerSource(ctx);
                 const self = identity();
-                if (agentId === self.agentId) return fail(`Refused: ${agentId} is this session's own Supervisor registration; a session cannot prompt itself.`, { op });
+                if (agentId === self.agentId)
+                    return fail(`Refused: ${agentId} is this session's own Supervisor registration; a session cannot prompt itself.`, { op });
                 return call("prompt", pick([
                     ["agent_id", agentId], ["text", text], ["mode", params.mode ?? "aside"], ["from", from], ["source", source],
                     ["sender_session_id", ctx?.sessionManager?.getSessionId?.()], ["wait_for", params.waitFor], ["wait_seconds", params.waitSeconds],
@@ -1459,42 +1601,50 @@ function createRemoteTool(pi, tracker, identity) {
             }
             const jobId = params.to?.trim();
             if (!jobId?.startsWith("sub_")) {
-                if (op === "cancel" && params.scheduleId) return call("cancel", { schedule_id: params.scheduleId }, params, signal);
+                if (op === "cancel" && params.scheduleId)
+                    return call("cancel", { schedule_id: params.scheduleId }, params, signal);
                 return fail("Remote job operations require an exact sub_ job id in to.", { op });
             }
             const callerSid = ctx?.sessionManager?.getSessionId?.();
             const callerProof = [["caller_session_id", callerSid], ["caller_root_session_id", callerSid]];
             if (op === "link") {
                 const parents = params.parents ?? params.secondaryParents;
-                if (!Array.isArray(parents) || parents.length === 0) return fail("link requires at least one root session id in parents.", { op, jobId });
+                if (!Array.isArray(parents) || parents.length === 0)
+                    return fail("link requires at least one root session id in parents.", { op, jobId });
                 return call("link", pick([["job_id", jobId], ["secondary_parents", parents], ["parents", parents], ...callerProof]), params, signal, jobId);
             }
-            if (op === "status") return call("status", pick([["job_id", jobId], ...callerProof]), params, signal, jobId);
-            if (op === "cancel") return call("cancel", pick([["job_id", jobId], ...callerProof]), params, signal, jobId);
-            if (op === "result") return call("result", pick([["job_id", jobId], ["max_chars", RESULT_MAX_CHARS], ...callerProof]), params, signal, jobId);
+            if (op === "status")
+                return call("status", pick([["job_id", jobId], ...callerProof]), params, signal, jobId);
+            if (op === "cancel")
+                return call("cancel", pick([["job_id", jobId], ...callerProof]), params, signal, jobId);
+            if (op === "result")
+                return call("result", pick([["job_id", jobId], ["max_chars", RESULT_MAX_CHARS], ...callerProof]), params, signal, jobId);
             if (op === "steer" || op === "message") {
                 const text = params.message?.trim();
-                if (!text) return fail(`${op} requires the text to deliver in message.`, { op, jobId });
+                if (!text)
+                    return fail(`${op} requires the text to deliver in message.`, { op, jobId });
                 const { source } = callerSource(ctx);
                 return call(op, pick([["job_id", jobId], ["text", text], ["source", source], ["mode", params.mode], ["sender_session_id", callerSid], ...callerProof]), params, signal, jobId);
             }
             if (op === "extend") {
                 const maxTime = params.maxTime?.trim();
                 const add = params.add?.trim();
-                if (!maxTime === !add) return fail("extend requires exactly one of maxTime (new total limit) or add (added to the current deadline).", { op, jobId });
+                if (!maxTime === !add)
+                    return fail("extend requires exactly one of maxTime (new total limit) or add (added to the current deadline).", { op, jobId });
                 return call("extend", pick([["job_id", jobId], ["max_time", maxTime], ["add", add], ...callerProof]), params, signal, jobId);
             }
             if (op === "schedule") {
                 const queued = params.message?.trim();
-                if (!queued) return fail("schedule requires the queued prompt in message.", { op, jobId });
+                if (!queued)
+                    return fail("schedule requires the queued prompt in message.", { op, jobId });
                 return call("schedule", pick([["job_id", jobId], ["prompt", queued], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["cwd", params.cwd], ["caller_model_policy", ompCallerModelPolicy(ctx)], ...callerProof, ["idempotency_key", params.idempotencyKey]]), params, signal, jobId);
             }
-            if (op === "events") return call("events", pick([["job_id", jobId], ["after", params.after], ["limit", params.limit], ...callerProof]), params, signal, jobId);
+            if (op === "events")
+                return call("events", pick([["job_id", jobId], ["after", params.after], ["limit", params.limit], ...callerProof]), params, signal, jobId);
             return call(op, pick([["job_id", jobId], ...callerProof]), params, signal, jobId);
         },
     };
 }
-
 const CRON_ACTIONS = ["create", "list", "get", "update", "pause", "resume", "run", "delete", "history"];
 const CRON_DESCRIPTION = [
     "Durable scheduled agent jobs on the Supervisor: each run is a fresh omp job with its own session, the schedule survives restarts of omp and the Supervisor, and the final message is delivered to targets.",
@@ -1503,115 +1653,130 @@ const CRON_DESCRIPTION = [
     "- `list`; `get`/`history` (`cronId`, `limit`); `update` (changed fields only); `pause`/`resume`/`run` (now)/`delete` take `cronId` (id or name).",
     "- Tell the scheduled prompt what to report; a run that has nothing to say should answer exactly [SILENT] and is not delivered.",
 ].join("\n");
-
 function resolveCronTargets(deliver, sessionId) {
-    if (deliver === undefined) return undefined;
+    if (deliver === undefined)
+        return undefined;
     const list = Array.isArray(deliver) ? deliver : String(deliver).split(/\s+/).filter(Boolean);
     return list.map(target => {
         if (target === "agent:self" || target === "self") {
-            if (!sessionId) throw new Error("agent:self needs a saved session; name an agent id instead");
+            if (!sessionId)
+                throw new Error("agent:self needs a saved session; name an agent id instead");
             return `agent:${sessionId}`;
         }
         if (target && typeof target === "object" && target.type === "agent" && (target.to === "self" || !target.to)) {
-            if (!sessionId) throw new Error("agent:self needs a saved session; name an agent id instead");
+            if (!sessionId)
+                throw new Error("agent:self needs a saved session; name an agent id instead");
             return { ...target, to: sessionId };
         }
         return target;
     });
 }
-
 function cronArgs(params, sessionId, ctx) {
     const args = {};
-    const set = (key, value) => { if (value !== undefined && value !== "") args[key] = value; };
+    const set = (key, value) => { if (value !== undefined && value !== "")
+        args[key] = value; };
     set("action", params.action);
     set("cron_id", params.cronId);
-    for (const key of ["name", "prompt", "schedule", "tz", "machine", "model", "thinking", "fallback", "cwd", "missed", "retries", "yolo", "limit"]) set(key, params[key]);
+    for (const key of ["name", "prompt", "schedule", "tz", "machine", "model", "thinking", "fallback", "cwd", "missed", "retries", "yolo", "limit"])
+        set(key, params[key]);
     set("max_time", params.maxTime);
     set("max_cost", params.maxCost);
-    if (params.tools !== undefined) args.tools = params.tools;
+    if (params.tools !== undefined)
+        args.tools = params.tools;
     const deliver = resolveCronTargets(params.deliver, sessionId);
-    if (deliver !== undefined) args.deliver = deliver;
-    if (["create", "update", "run"].includes(params.action)) set("caller_model_policy", ompCallerModelPolicy(ctx));
+    if (deliver !== undefined)
+        args.deliver = deliver;
+    if (["create", "update", "run"].includes(params.action))
+        set("caller_model_policy", ompCallerModelPolicy(ctx));
     return args;
 }
-
 const cronTime = value => typeof value === "string" && value && !value.startsWith("0001-") ? value : "";
 const CRON_REPORT_PREVIEW = 200;
 const CRON_DONE = { create: "created", update: "updated", pause: "paused", resume: "resumed", run: "run requested" };
-
 function cronLine(c) {
     const state = c.done ? "done" : c.enabled ? (c.active_job_id ? `running ${c.active_job_id}` : `next ${cronTime(c.next_run_at) || "-"}`) : "paused";
     const last = c.last_status ? `, last ${c.last_status}` : "";
     const to = Array.isArray(c.deliver) && c.deliver.length ? `, to ${c.deliver.join("+")}` : "";
     return `${c.cron_id}  ${c.name}  [${c.schedule}]  ${state}${last}, ${c.run_count ?? 0} runs${to}`;
 }
-
 function formatCronList(payload) {
     const crons = Array.isArray(payload?.crons) ? payload.crons : [];
-    if (crons.length === 0) return "No crons. Create one with /supervisor cron add <schedule> -- <prompt>.";
+    if (crons.length === 0)
+        return "No crons. Create one with /supervisor cron add <schedule> -- <prompt>.";
     return crons.map(cronLine).join("\n");
 }
-
 function cronRunLine(run) {
     const started = cronTime(run.started_at), ended = cronTime(run.ended_at);
     const took = started && ended ? ` (${elapsedLabel(Date.parse(ended) - Date.parse(started))})` : "";
     const fields = [run.job_id || "-", run.trigger || "-", run.status || "-", `${started || cronTime(run.scheduled_for) || "-"}${ended ? ` -> ${ended}` : ""}${took}`];
-    if (run.attempt) fields.push(`attempt ${run.attempt}`);
-    if (run.error) fields.push(`error: ${oneLine(run.error, CRON_REPORT_PREVIEW)}`);
-    if (run.report) fields.push(`report: ${oneLine(run.report, CRON_REPORT_PREVIEW)}`);
+    if (run.attempt)
+        fields.push(`attempt ${run.attempt}`);
+    if (run.error)
+        fields.push(`error: ${oneLine(run.error, CRON_REPORT_PREVIEW)}`);
+    if (run.report)
+        fields.push(`report: ${oneLine(run.report, CRON_REPORT_PREVIEW)}`);
     return fields.join("  ");
 }
-
 function cronRunLines(runs) {
-    if (runs.length === 0) return ["no runs yet"];
+    if (runs.length === 0)
+        return ["no runs yet"];
     const lines = runs.map(cronRunLine);
-    if (runs.some(run => run.job_id && oneLine(run.report, Infinity).length > CRON_REPORT_PREVIEW)) lines.push(`Report previews stop at ${CRON_REPORT_PREVIEW} chars; remote op \`result\` with \`to\` set to a run's job id returns the full report.`);
+    if (runs.some(run => run.job_id && oneLine(run.report, Infinity).length > CRON_REPORT_PREVIEW))
+        lines.push(`Report previews stop at ${CRON_REPORT_PREVIEW} chars; remote op \`result\` with \`to\` set to a run's job id returns the full report.`);
     return lines;
 }
-
 function cronScheduleLabel(s) {
-    if (!isRecord(s)) return String(s ?? "-");
+    if (!isRecord(s))
+        return String(s ?? "-");
     const base = s.kind === "cron" ? `cron ${s.expr}` : s.kind === "every" ? `every ${s.every}` : s.kind === "at" ? `at ${s.at}` : String(s.kind);
     return s.tz ? `${base} ${s.tz}` : base;
 }
-
 const cronTargetLabel = t => isRecord(t) ? `${t.type}${t.to || t.path || t.url || t.tool ? `:${t.to || t.path || t.url || t.tool}` : ""}` : String(t);
-
 function formatCronGet(payload) {
     const c = isRecord(payload.cron) ? payload.cron : {};
     const lines = [cronLine({ ...c, cron_id: c.id ?? payload.cron_id, schedule: cronScheduleLabel(c.schedule), deliver: [] })];
     lines.push(`prompt: ${oneLine(c.prompt, CRON_REPORT_PREVIEW)}`);
     const launch = [["machine", c.machine], ["cwd", c.cwd], ["model", c.model], ["thinking", c.thinking], ["fallback", c.fallback], ["max time", c.max_time], ["max cost", c.max_cost], ["tools", Array.isArray(c.tools) ? c.tools.join(",") : ""], ["retries", c.retries], ["missed", c.missed]]
         .filter(([, value]) => value !== undefined && value !== "").map(([key, value]) => `${key} ${value}`);
-    if (c.yolo) launch.push("yolo");
-    if (launch.length) lines.push(`launch: ${launch.join(", ")}`);
-    if (Array.isArray(c.deliver) && c.deliver.length) lines.push(`deliver: ${c.deliver.map(cronTargetLabel).join(", ")}`);
+    if (c.yolo)
+        launch.push("yolo");
+    if (launch.length)
+        lines.push(`launch: ${launch.join(", ")}`);
+    if (Array.isArray(c.deliver) && c.deliver.length)
+        lines.push(`deliver: ${c.deliver.map(cronTargetLabel).join(", ")}`);
     const times = [["created", cronTime(c.created_at)], ["updated", cronTime(c.updated_at)], ["last run", cronTime(c.last_run_at)], ["retry at", cronTime(c.retry_at)]].filter(([, value]) => value).map(([key, value]) => `${key} ${value}`);
-    if (c.failure_streak) times.push(`failure streak ${c.failure_streak}`);
-    if (times.length) lines.push(times.join(", "));
+    if (c.failure_streak)
+        times.push(`failure streak ${c.failure_streak}`);
+    if (times.length)
+        lines.push(times.join(", "));
     lines.push("runs:", ...cronRunLines(Array.isArray(payload.runs) ? payload.runs : []));
     return lines.join("\n");
 }
-
 function formatCronResult(action, payload) {
-    if (action === "list") return formatCronList(payload);
-    if (action === "get") return formatCronGet(payload);
-    if (action === "history") return [`${payload.cron_id} runs, newest first:`, ...cronRunLines(Array.isArray(payload.runs) ? payload.runs : [])].join("\n");
-    if (action === "delete") return `deleted ${payload.cron_id}${payload.note ? `; ${payload.note}` : ""}`;
+    if (action === "list")
+        return formatCronList(payload);
+    if (action === "get")
+        return formatCronGet(payload);
+    if (action === "history")
+        return [`${payload.cron_id} runs, newest first:`, ...cronRunLines(Array.isArray(payload.runs) ? payload.runs : [])].join("\n");
+    if (action === "delete")
+        return `deleted ${payload.cron_id}${payload.note ? `; ${payload.note}` : ""}`;
     return `${CRON_DONE[action]}: ${cronLine(payload)}`;
 }
-
 function parseCronCommand(rest) {
     const text = String(rest || "").trim();
     const [verb = "list", ...words] = text.split(/\s+/).filter(Boolean);
     const simple = { list: "list", ls: "list", show: "get", get: "get", history: "history", pause: "pause", resume: "resume", run: "run", rm: "delete", delete: "delete" };
     if (simple[verb]) {
-        if (simple[verb] !== "list" && !words[0]) throw new Error(`/supervisor cron ${verb} needs a cron id or name`);
+        if (simple[verb] !== "list" && !words[0])
+            throw new Error(`/supervisor cron ${verb} needs a cron id or name`);
         return simple[verb] === "list" ? { action: "list" } : { action: simple[verb], cronId: words.join(" ") };
     }
-    if (verb !== "add") throw new Error("Usage: /supervisor cron add <schedule> [--to target] [--model m] [--cwd dir] [--tools a,b] [--max-cost usd] [--max-time 30m] [--missed skip] [--name n] -- <prompt> | list | show|history|pause|resume|run|rm <id>");
+    if (verb !== "add")
+        throw new Error("Usage: /supervisor cron add <schedule> [--to target] [--model m] [--cwd dir] [--tools a,b] [--max-cost usd] [--max-time 30m] [--missed skip] [--name n] -- <prompt> | list | show|history|pause|resume|run|rm <id>");
     const sep = text.indexOf(" -- ");
-    if (sep < 0) throw new Error("/supervisor cron add needs ` -- ` before the prompt");
+    if (sep < 0)
+        throw new Error("/supervisor cron add needs ` -- ` before the prompt");
     const prompt = text.slice(sep + 4).trim();
     const tokens = text.slice(text.indexOf("add") + 3, sep).trim().split(/\s+/).filter(Boolean);
     const params = { action: "create", prompt, deliver: [] };
@@ -1624,17 +1789,22 @@ function parseCronCommand(rest) {
             continue;
         }
         const value = tokens[++i];
-        if (value === undefined) throw new Error(`${tokens[i - 1]} needs a value`);
-        if (key === "deliver") params.deliver.push(value);
-        else if (key === "tools") params.tools = value.split(",").filter(Boolean);
-        else params[key] = value;
+        if (value === undefined)
+            throw new Error(`${tokens[i - 1]} needs a value`);
+        if (key === "deliver")
+            params.deliver.push(value);
+        else if (key === "tools")
+            params.tools = value.split(",").filter(Boolean);
+        else
+            params[key] = value;
     }
-    if (!prompt) throw new Error("/supervisor cron add needs a prompt after ` -- `");
+    if (!prompt)
+        throw new Error("/supervisor cron add needs a prompt after ` -- `");
     params.schedule = schedule.join(" ");
-    if (params.deliver.length === 0) params.deliver = ["agent:self", "file"];
+    if (params.deliver.length === 0)
+        params.deliver = ["agent:self", "file"];
     return params;
 }
-
 function createCronTool(pi) {
     const { Type } = pi.typebox;
     const str = description => Type.Optional(Type.String({ description }));
@@ -1669,44 +1839,50 @@ function createCronTool(pi) {
             let args;
             try {
                 args = cronArgs(params, ctx?.sessionManager?.getSessionId?.() || "", ctx);
-            } catch (error) {
+            }
+            catch (error) {
                 return { content: [{ type: "text", text: errorMessage(error) }], details: { action: params.action }, isError: true };
             }
             const res = await callSupervisorTool(resolveEndpoint(), "cron", args, { signal, timeoutMs: 30000 });
-            if (!res.ok) return { content: [{ type: "text", text: `Supervisor cron ${params.action} failed: ${res.error}` }], details: { action: params.action }, isError: true };
+            if (!res.ok)
+                return { content: [{ type: "text", text: `Supervisor cron ${params.action} failed: ${res.error}` }], details: { action: params.action }, isError: true };
             const payload = parseRecord(res.text);
             const text = payload ? formatCronResult(params.action, payload) : res.text;
             return { content: [{ type: "text", text }], details: { action: params.action, ...(payload ? { payload } : {}) } };
         },
     };
 }
-
 async function cronCommand(rest, ctx) {
     const params = parseCronCommand(rest);
     const res = await callSupervisorTool(resolveEndpoint(), "cron", cronArgs(params, ctx?.sessionManager?.getSessionId?.() || "", ctx), { timeoutMs: 30000 });
-    if (!res.ok) return `/supervisor cron ${params.action} failed: ${res.error}`;
+    if (!res.ok)
+        return `/supervisor cron ${params.action} failed: ${res.error}`;
     const payload = parseRecord(res.text);
     return payload ? formatCronResult(params.action, payload) : res.text;
 }
-
 function runProcess(command, args, { input, timeoutMs = 60000 } = {}) {
     return new Promise(resolve => {
         let stdout = "", stderr = "", done = false;
         let child;
         const finish = result => {
-            if (done) return;
+            if (done)
+                return;
             done = true;
             clearTimeout(timer);
             resolve(result);
         };
         try {
             child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-        } catch (error) {
+        }
+        catch (error) {
             resolve({ code: -1, stdout: "", stderr: errorMessage(error) });
             return;
         }
         const timer = setTimeout(() => {
-            try { child.kill(); } catch { }
+            try {
+                child.kill();
+            }
+            catch { }
             finish({ code: -1, stdout, stderr: `${stderr}\ntimed out after ${timeoutMs}ms` });
         }, timeoutMs);
         child.stdout.on("data", chunk => { stdout += chunk; });
@@ -1717,32 +1893,27 @@ function runProcess(command, args, { input, timeoutMs = 60000 } = {}) {
         child.stdin.end(input ?? "");
     });
 }
-
 const SSH_OPTION_KEYS = new Set(["user", "port", "identityfile", "identitiesonly", "hostkeyalias", "userknownhostsfile", "stricthostkeychecking", "hostname", "connecttimeout"]);
-
 function sshArgs(target, remoteCommand) {
     const entry = typeof target === "string" ? { sshHost: target } : target;
     const proxy = entry.proxyCommand || "";
     const args = ["-T", "-o", "BatchMode=yes", "-o", `ConnectTimeout=${proxy ? 90 : 10}`];
-    if (proxy) args.push("-o", `ProxyCommand=${proxy}`);
-    for (const option of entry.sshOptions || []) args.push("-o", option);
+    if (proxy)
+        args.push("-o", `ProxyCommand=${proxy}`);
+    for (const option of entry.sshOptions || [])
+        args.push("-o", option);
     return [...args, "--", entry.sshHost, remoteCommand];
 }
-
 function sshRun(target, remoteCommand, options) {
     return runProcess("ssh", sshArgs(target, remoteCommand), options);
 }
-
 function shellQuoteArg(value) {
     return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
-
 function nodeEval(nodeCommand, source) {
     return `${nodeCommand} -e "eval(Buffer.from('${Buffer.from(source).toString("base64")}','base64').toString())"`;
 }
-
 const PROBE_SOURCE = "const os=require('os');console.log(JSON.stringify({platform:process.platform,arch:process.arch,home:os.homedir(),hostname:os.hostname(),node:process.execPath,version:process.version}))";
-
 function installSource(relDir, fileName) {
     return [
         "const fs=require('fs'),os=require('os'),path=require('path'),url=require('url');",
@@ -1755,70 +1926,86 @@ function installSource(relDir, fileName) {
         "});",
     ].join("");
 }
-
 function lastJsonLine(text) {
     const lines = String(text || "").trim().split(/\r?\n/).reverse();
     for (const line of lines) {
         const parsed = parseRecord(line.trim());
-        if (parsed) return parsed;
+        if (parsed)
+            return parsed;
     }
     return undefined;
 }
-
 function quoteIfNeeded(value) {
     return /[\s"'$`\\]/.test(value) ? `'${value.replace(/'/g, "'\\''")}'` : value;
 }
-
 function readMachines() {
     return readJsonObject(machinesFilePath()) ?? {};
 }
-
 async function targetAdd(tokens, endpoint) {
     const positional = [];
     let osFlag = "", relDir = ".omp/agent", proxyCommand = "", factoryComputer = "";
     const sshOptions = [];
     for (let i = 0; i < tokens.length; i++) {
-        if (tokens[i] === "--os") osFlag = tokens[++i] ?? "";
-        else if (tokens[i] === "--dir") relDir = tokens[++i] ?? "";
-        else if (tokens[i] === "--factory-computer") factoryComputer = tokens[++i] ?? "";
-        else if (tokens[i] === "--ssh-option") sshOptions.push(tokens[++i] ?? "");
+        if (tokens[i] === "--os")
+            osFlag = tokens[++i] ?? "";
+        else if (tokens[i] === "--dir")
+            relDir = tokens[++i] ?? "";
+        else if (tokens[i] === "--factory-computer")
+            factoryComputer = tokens[++i] ?? "";
+        else if (tokens[i] === "--ssh-option")
+            sshOptions.push(tokens[++i] ?? "");
         else if (tokens[i] === "--proxy-command") {
             proxyCommand = tokens.slice(i + 1).join(" ");
             break;
         }
-        else positional.push(tokens[i]);
+        else
+            positional.push(tokens[i]);
     }
     const [name, sshHost] = positional;
     const usage = "Usage: /supervisor target add <name> <sshHost> [--os linux|darwin|windows] [--dir <dir relative to the target home, default .omp/agent>] [--factory-computer <name>] [--ssh-option Key=Value]... [--proxy-command <command...> (must come last)]";
-    if (!name || !sshHost || positional.length > 2) return usage;
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) return `Invalid target name ${JSON.stringify(name)}: use letters, digits, dot, dash or underscore.`;
-    if (sshHost.startsWith("-") || /[\s\0]/.test(sshHost)) return `Invalid ssh host ${JSON.stringify(sshHost)}.`;
-    if (osFlag && !["linux", "darwin", "windows"].includes(osFlag)) return `--os must be linux, darwin or windows. ${usage}`;
-    if (!relDir || path.isAbsolute(relDir) || /^[A-Za-z]:/.test(relDir) || relDir.split(/[\\/]/).includes("..")) return "--dir must be a path relative to the target's home directory.";
-    if (proxyCommand && factoryComputer) return "--proxy-command and --factory-computer are exclusive.";
-    if (factoryComputer && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(factoryComputer)) return `Invalid Factory computer name ${JSON.stringify(factoryComputer)}.`;
+    if (!name || !sshHost || positional.length > 2)
+        return usage;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
+        return `Invalid target name ${JSON.stringify(name)}: use letters, digits, dot, dash or underscore.`;
+    if (sshHost.startsWith("-") || /[\s\0]/.test(sshHost))
+        return `Invalid ssh host ${JSON.stringify(sshHost)}.`;
+    if (osFlag && !["linux", "darwin", "windows"].includes(osFlag))
+        return `--os must be linux, darwin or windows. ${usage}`;
+    if (!relDir || path.isAbsolute(relDir) || /^[A-Za-z]:/.test(relDir) || relDir.split(/[\\/]/).includes(".."))
+        return "--dir must be a path relative to the target's home directory.";
+    if (proxyCommand && factoryComputer)
+        return "--proxy-command and --factory-computer are exclusive.";
+    if (factoryComputer && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(factoryComputer))
+        return `Invalid Factory computer name ${JSON.stringify(factoryComputer)}.`;
     for (const option of sshOptions) {
         const [key, value] = [option.slice(0, option.indexOf("=")), option.slice(option.indexOf("=") + 1)];
-        if (!option.includes("=") || !SSH_OPTION_KEYS.has(key.trim().toLowerCase()) || !value.trim()) return `--ssh-option ${JSON.stringify(option)} is not allowed (${[...SSH_OPTION_KEYS].join(", ")}).`;
+        if (!option.includes("=") || !SSH_OPTION_KEYS.has(key.trim().toLowerCase()) || !value.trim())
+            return `--ssh-option ${JSON.stringify(option)} is not allowed (${[...SSH_OPTION_KEYS].join(", ")}).`;
     }
     const probeTarget = { sshHost, sshOptions };
-    if (proxyCommand) probeTarget.proxyCommand = proxyCommand;
+    if (proxyCommand)
+        probeTarget.proxyCommand = proxyCommand;
     if (factoryComputer) {
-        if (!process.env.FACTORY_API_KEY && !process.env.FACTORY_API_KEY_FILE) return "--factory-computer needs FACTORY_API_KEY or FACTORY_API_KEY_FILE in the environment of this session and of the Supervisor service.";
+        if (!process.env.FACTORY_API_KEY && !process.env.FACTORY_API_KEY_FILE)
+            return "--factory-computer needs FACTORY_API_KEY or FACTORY_API_KEY_FILE in the environment of this session and of the Supervisor service.";
         let binary;
         try {
             binary = await ensureSupervisorBinary();
-        } catch (error) {
+        }
+        catch (error) {
             return `Cannot locate the Supervisor binary for factory-tunnel: ${errorMessage(error)}`;
         }
-        if (!binary) return "No Supervisor binary for this platform; factory-tunnel is unavailable.";
+        if (!binary)
+            return "No Supervisor binary for this platform; factory-tunnel is unavailable.";
         probeTarget.proxyCommand = `${shellQuoteArg(binary)} factory-tunnel ${shellQuoteArg(factoryComputer)}`;
     }
-    if (endpoint.mode !== "hub-local") return `This session is a client of ${endpoint.url}; run /supervisor target add on the hub host, where the Supervisor reads ${machinesFilePath()}.`;
+    if (endpoint.mode !== "hub-local")
+        return `This session is a client of ${endpoint.url}; run /supervisor target add on the hub host, where the Supervisor reads ${machinesFilePath()}.`;
     let source;
     try {
         source = readFileSync(RPC_HOST_SOURCE);
-    } catch (error) {
+    }
+    catch (error) {
         return `Cannot read the bundled spawn host ${RPC_HOST_SOURCE}: ${errorMessage(error)}`;
     }
     const out = [];
@@ -1837,21 +2024,26 @@ async function targetAdd(tokens, endpoint) {
             probe = lastJsonLine((await sshRun(probeTarget, nodeEval(nodeCommand, PROBE_SOURCE), { timeoutMs: 120000 })).stdout);
         }
     }
-    if (!probe) return `${out.join("\n")}\nnode was not found on ${sshHost}. Install Node.js 18 or newer there (on PATH for non-interactive ssh), then retry.`;
+    if (!probe)
+        return `${out.join("\n")}\nnode was not found on ${sshHost}. Install Node.js 18 or newer there (on PATH for non-interactive ssh), then retry.`;
     const platformName = probe.platform === "win32" ? "windows" : probe.platform;
-    if (osFlag && osFlag !== platformName) return `${out.join("\n")}\n${sshHost} reports platform ${probe.platform}, not ${osFlag}.`;
+    if (osFlag && osFlag !== platformName)
+        return `${out.join("\n")}\n${sshHost} reports platform ${probe.platform}, not ${osFlag}.`;
     out.push(`node ${probe.version} on ${probe.platform}/${probe.arch}, home ${probe.home}`);
     const install = await sshRun(probeTarget, nodeEval(nodeCommand, installSource(toPosix(relDir), "omp-rpc-host.mjs")), { input: source, timeoutMs: 120000 });
     const installed = lastJsonLine(install.stdout);
-    if (!installed?.ok) return `${out.join("\n")}\nCopying omp-rpc-host.mjs failed: ${installed?.error || install.stderr.trim() || `exit ${install.code}`}`;
+    if (!installed?.ok)
+        return `${out.join("\n")}\nCopying omp-rpc-host.mjs failed: ${installed?.error || install.stderr.trim() || `exit ${install.code}`}`;
     out.push(`installed ${installed.file}`);
-    if (!installed.ompPresent) out.push(`warning: omp was not found at ${installed.omp} on ${sshHost}; install omp there (or set OMP_BIN) before spawning jobs on it.`);
+    if (!installed.ompPresent)
+        out.push(`warning: omp was not found at ${installed.omp} on ${sshHost}; install omp there (or set OMP_BIN) before spawning jobs on it.`);
     const windows = probe.platform === "win32";
     const command = windows ? `node ${installed.file}` : `${probe.node ? quoteIfNeeded(probe.node) : nodeCommand} ${quoteIfNeeded(installed.file)}`;
     let machines;
     try {
         machines = readMachines();
-    } catch (error) {
+    }
+    catch (error) {
         return `${out.join("\n")}\nCannot read ${machinesFilePath()}: ${errorMessage(error)}`;
     }
     const previous = machines[name] && typeof machines[name] === "object" ? machines[name] : {};
@@ -1872,73 +2064,83 @@ async function targetAdd(tokens, endpoint) {
     out.push(`${previous.sshHost ? "replaced" : "added"} ${name} in ${machinesFilePath()}: ${command}`);
     const smoke = await callSupervisorTool(endpoint, "machines", {}, { timeoutMs: 30000 });
     const listed = smoke.ok ? parseRecord(smoke.text)?.machines?.find?.(row => row?.id === name) : undefined;
-    if (!smoke.ok) out.push(`smoke: Supervisor machines failed: ${smoke.error}`);
-    else if (!listed) out.push(`smoke: ${name} is missing from the Supervisor machines list; the running service may read another machines file (SUPERVISOR_REMOTE_MACHINES_FILE).`);
-    else out.push(`smoke: Supervisor lists ${name} (${listed.platform || probe.platform}/${listed.architecture || probe.arch}); spawn with remote op spawn machine ${name}.`);
+    if (!smoke.ok)
+        out.push(`smoke: Supervisor machines failed: ${smoke.error}`);
+    else if (!listed)
+        out.push(`smoke: ${name} is missing from the Supervisor machines list; the running service may read another machines file (SUPERVISOR_REMOTE_MACHINES_FILE).`);
+    else
+        out.push(`smoke: Supervisor lists ${name} (${listed.platform || probe.platform}/${listed.architecture || probe.arch}); spawn with remote op spawn machine ${name}.`);
     return out.join("\n");
 }
-
 function hubAdminRefusal(sub, endpoint) {
-    if (endpoint.mode === "hub-local") return undefined;
+    if (endpoint.mode === "hub-local")
+        return undefined;
     return `/supervisor ${sub} is a hub-admin command, and this host is a client of ${endpoint.url} (${endpoint.urlSource}). Run it on the hub host itself; nothing was changed here.`;
 }
-
 async function nativeJobsList(sessionId) {
-    if (!sessionId) return "This session has no id yet, so it cannot own remote jobs.";
+    if (!sessionId)
+        return "This session has no id yet, so it cannot own remote jobs.";
     const endpoint = resolveEndpoint();
     const rows = [];
     let offset = 0, scanned = 0, total = 0;
     for (let page = 0; page < HUB_JOBS_MAX_PAGES; page++) {
         const res = await callSupervisorTool(endpoint, "jobs", { limit: HUB_JOBS_PAGE_LIMIT, offset }, { timeoutMs: 30000 });
-        if (!res.ok) return `Supervisor jobs failed: ${res.error}`;
+        if (!res.ok)
+            return `Supervisor jobs failed: ${res.error}`;
         const payload = parseRecord(res.text);
-        if (!payload || !Array.isArray(payload.jobs)) return "Supervisor returned an unreadable jobs page.";
+        if (!payload || !Array.isArray(payload.jobs))
+            return "Supervisor returned an unreadable jobs page.";
         total = Number(payload.total) || 0;
         scanned += payload.jobs.length;
         for (const row of payload.jobs) {
-            if (isRecord(row) && (row.parent_session_id === sessionId || row.root_session_id === sessionId)) rows.push(row);
+            if (isRecord(row) && (row.parent_session_id === sessionId || row.root_session_id === sessionId))
+                rows.push(row);
         }
-        if (!Number.isSafeInteger(payload.next_offset) || payload.next_offset <= offset) break;
+        if (!Number.isSafeInteger(payload.next_offset) || payload.next_offset <= offset)
+            break;
         offset = payload.next_offset;
     }
     const head = `Remote jobs of this session (tracking: native omp remote tool; ${scanned} of ${total} hub jobs scanned, newest first):`;
-    if (rows.length === 0) return `${head}\nNone.`;
+    if (rows.length === 0)
+        return `${head}\nNone.`;
     return [head, ...rows.map(row => {
-        const started = Date.parse(row.start_time || "");
-        const age = Number.isFinite(started) ? `, started ${elapsedLabel(Date.now() - started)} ago` : "";
-        return `- ${row.job_id}${row.machine ? ` on ${row.machine}` : ""}: ${row.status || "unknown"}${row.model ? `, ${row.model}` : ""}${age}`;
-    }), "/supervisor transcript <sub_ job id> shows a job's transcript."].join("\n");
+            const started = Date.parse(row.start_time || "");
+            const age = Number.isFinite(started) ? `, started ${elapsedLabel(Date.now() - started)} ago` : "";
+            return `- ${row.job_id}${row.machine ? ` on ${row.machine}` : ""}: ${row.status || "unknown"}${row.model ? `, ${row.model}` : ""}${age}`;
+        }), "/supervisor transcript <sub_ job id> shows a job's transcript."].join("\n");
 }
-
 function targetList() {
     let machines;
     try {
         machines = readMachines();
-    } catch (error) {
+    }
+    catch (error) {
         return `Cannot read ${machinesFilePath()}: ${errorMessage(error)}`;
     }
     const names = Object.keys(machines);
-    if (names.length === 0) return `No spawn targets in ${machinesFilePath()}.`;
+    if (names.length === 0)
+        return `No spawn targets in ${machinesFilePath()}.`;
     return [`Spawn targets in ${machinesFilePath()}:`, ...names.map(name => {
-        const m = machines[name] ?? {};
-        return `  ${name}${m.default ? " (default)" : ""}: ssh ${m.sshHost}, ${m.platform || "?"}/${m.architecture || "?"}, ${m.command}`;
-    })].join("\n");
+            const m = machines[name] ?? {};
+            return `  ${name}${m.default ? " (default)" : ""}: ssh ${m.sshHost}, ${m.platform || "?"}/${m.architecture || "?"}, ${m.command}`;
+        })].join("\n");
 }
-
 function targetRemove(name) {
-    if (!name) return "Usage: /supervisor target remove <name>";
+    if (!name)
+        return "Usage: /supervisor target remove <name>";
     let machines;
     try {
         machines = readMachines();
-    } catch (error) {
+    }
+    catch (error) {
         return `Cannot read ${machinesFilePath()}: ${errorMessage(error)}`;
     }
-    if (!(name in machines)) return `${name} is not in ${machinesFilePath()}.`;
+    if (!(name in machines))
+        return `${name} is not in ${machinesFilePath()}.`;
     delete machines[name];
     writeJsonFile(machinesFilePath(), machines);
     return `Removed ${name} from ${machinesFilePath()}. The copied omp-rpc-host.mjs stays on the target.`;
 }
-
 function clientSetupLines(url) {
     const file = tokenFilePath();
     return [
@@ -1953,12 +2155,13 @@ function clientSetupLines(url) {
         "  3. Start omp. A client whose SUPERVISOR_URL is not its own local hub address never starts a local service.",
     ];
 }
-
 async function hubCommand(listenArg) {
     const endpoint = resolveEndpoint();
-    if (endpoint.mode !== "hub-local") return `This session is a client of ${endpoint.url}. Run /supervisor hub on the hub host itself (without SUPERVISOR_URL pointing elsewhere).`;
+    if (endpoint.mode !== "hub-local")
+        return `This session is a client of ${endpoint.url}. Run /supervisor hub on the hub host itself (without SUPERVISOR_URL pointing elsewhere).`;
     const listenHost = String(listenArg || "127.0.0.1").trim().replace(/^\[|\]$/g, "");
-    if (!/^[A-Za-z0-9.:%-]+$/.test(listenHost)) return `Invalid listen host ${JSON.stringify(listenArg)}.`;
+    if (!/^[A-Za-z0-9.:%-]+$/.test(listenHost))
+        return `Invalid listen host ${JSON.stringify(listenArg)}.`;
     const previousUrl = localUrl();
     const nextUrl = urlForHost(listenHost);
     writeJsonFile(hubConfigPath(), { listenHost });
@@ -1967,15 +2170,18 @@ async function hubCommand(listenArg) {
     if (pluginOwnsProcess(state)) {
         try {
             process.kill(state.pid);
-        } catch (error) {
+        }
+        catch (error) {
             return `${out.join("\n")}\nCould not stop the plugin-started service (pid ${state.pid}): ${errorMessage(error)}`;
         }
         await waitHealthy(previousUrl, false, 10000);
         spawnSupervisor(state.binary, listenHost);
         out.push(await waitHealthy(nextUrl, true, 15000) ? `Restarted the plugin-started service on ${nextUrl}.` : `Restarted the service, but ${nextUrl}/health is not answering yet; see ${path.join(supervisorHome(), "plugin-service.log")}.`);
-    } else if (await supervisorHealthy(previousUrl)) {
+    }
+    else if (await supervisorHealthy(previousUrl)) {
         out.push(`A Supervisor already answers on ${previousUrl}, but this plugin did not start it, so it was left running. Restart it yourself with FASTMCP_HOST=${listenHost} (and auth on), or stop it and start a new omp session.`);
-    } else {
+    }
+    else {
         out.push(await ensureSupervisorService() ? `Started the local service on ${nextUrl}.` : `Could not start the local service on ${nextUrl}; see ${path.join(supervisorHome(), "plugin-service.log")}.`);
     }
     const conn = readConnection();
@@ -1989,11 +2195,11 @@ async function hubCommand(listenArg) {
     }
     const clientUrl = listenHost === "0.0.0.0" || listenHost === "::" ? `http://<this-hub-address>:${SUPERVISOR_PORT}` : nextUrl;
     out.push(`MCP auth: required for ${listenHost} (non-loopback). /mcp needs Authorization: Bearer <registry token>; /health stays open.`);
-    if (listenHost === "0.0.0.0" || listenHost === "::") out.push("Warning: binding every interface exposes the hub beyond your private network; prefer a Tailscale or LAN address.");
+    if (listenHost === "0.0.0.0" || listenHost === "::")
+        out.push("Warning: binding every interface exposes the hub beyond your private network; prefer a Tailscale or LAN address.");
     out.push(...clientSetupLines(clientUrl));
     return out.join("\n");
 }
-
 async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cronOwner) {
     const endpoint = resolveEndpoint();
     const out = [
@@ -2002,7 +2208,8 @@ async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cron
         `url: ${endpoint.url} (${endpoint.urlSource})`,
         `mcp: ${endpoint.mcpUrl} (${endpoint.mcpSource})`,
     ];
-    if (endpoint.invalid) out.push(`warning: ${connectionPath()} is not valid JSON`);
+    if (endpoint.invalid)
+        out.push(`warning: ${connectionPath()} is not valid JSON`);
     out.push(`health: ${await supervisorHealthy(mcpBaseUrl(endpoint)) ? "healthy" : "unreachable"}`);
     try {
         const res = await fetch(endpoint.mcpUrl, {
@@ -2012,7 +2219,8 @@ async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cron
             body: JSON.stringify({ jsonrpc: "2.0", id: "omp-plugin-auth-probe", method: "tools/list", params: {} }),
         });
         out.push(`mcp auth: ${res.status === 401 ? "required (401 without a token)" : res.ok ? "not required (open /mcp)" : `unknown (HTTP ${res.status} without a token)`}`);
-    } catch (error) {
+    }
+    catch (error) {
         out.push(`mcp auth: unknown (${errorMessage(error)})`);
     }
     out.push(`token: ${endpoint.token ? `configured from ${endpoint.tokenSource}` : "missing"}`);
@@ -2020,7 +2228,8 @@ async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cron
         const state = readServiceState();
         out.push(`listen host: ${hubListenHost()}`);
         out.push(`local service: ${pluginOwnsProcess(state) ? `started by this plugin (pid ${state.pid})` : "not started by this plugin"}`);
-    } else {
+    }
+    else {
         out.push("bootstrap: off (client of a remote hub: no local service, no binary download)");
     }
     out.push(`registered agent: ${identity().agentId || "not registered"}`);
@@ -2029,12 +2238,12 @@ async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cron
     out.push(`job tracking: ${trackingLabel()}`);
     return out.join("\n");
 }
-
 export default function supervisorAgent(pi) {
     if (RUNS_AS_PLUGIN && existsSync(looseCopyPath())) {
         let warned = false;
         pi.on("session_start", (_event, ctx) => {
-            if (warned || !ctx.hasUI) return;
+            if (warned || !ctx.hasUI)
+                return;
             warned = true;
             ctx.ui.notify(`omp-supervisor plugin is inactive: ${looseCopyPath()} (the standalone Supervisor client) is also installed. Running both would register this session twice and deliver Supervisor messages twice. Keep one: delete that file, or uninstall the omp-supervisor plugin.`, "warning");
         });
@@ -2049,7 +2258,8 @@ export default function supervisorAgent(pi) {
         pi.registerTool(createCronTool(pi));
         cronOwner = "registered by this plugin";
     };
-    if (typeof pi.getAllTools !== "function") registerCron();
+    if (typeof pi.getAllTools !== "function")
+        registerCron();
     let stopCurrent = async () => { };
     let onAgentEnd = () => { };
     let onTurn = () => { };
@@ -2057,16 +2267,20 @@ export default function supervisorAgent(pi) {
     let generation = 0;
     let remoteOwner = "not registered yet";
     const ensureSessionTools = () => {
-        if (remoteOwner === "plugin" || remoteOwner === "native") return;
+        if (remoteOwner === "plugin" || remoteOwner === "native")
+            return;
         let tools;
         try {
             tools = pi.getAllTools();
-        } catch {
+        }
+        catch {
             return;
         }
         if (cronOwner === "not registered yet") {
-            if (tools.some(tool => tool?.name === "cron")) cronOwner = "provided by host or another extension";
-            else registerCron();
+            if (tools.some(tool => tool?.name === "cron"))
+                cronOwner = "provided by host or another extension";
+            else
+                registerCron();
         }
         if (tools.some(tool => tool?.name === "remote")) {
             remoteOwner = "native";
@@ -2087,23 +2301,33 @@ export default function supervisorAgent(pi) {
             const sub = tokens[0] || "status";
             let text;
             try {
-                if (sub === "status") text = await statusCommand(tracker, () => selfIdentity(), () => remoteOwner === "native" ? "native remote tool (this omp ships its own)" : remoteOwner === "plugin" ? "registered by this plugin" : remoteOwner, trackingLabel, cronOwner);
-                else if (sub === "jobs") text = pluginTracks() ? tracker.list() : await nativeJobsList(ctx.sessionManager?.getSessionId?.() || "");
-                else if (sub === "transcript") text = await transcriptCommand(tracker, tokens[1], ctx);
-                else if (sub === "cron") text = await cronCommand(String(args || "").trim().replace(/^cron\b/, ""), ctx);
-                else if (sub === "hub" || sub === "target") text = hubAdminRefusal(sub === "target" ? `target ${tokens[1] || ""}`.trim() : sub, resolveEndpoint())
-                    ?? (sub === "hub" ? await hubCommand(tokens[1])
-                        : tokens[1] === "add" ? await targetAdd(tokens.slice(2), resolveEndpoint())
-                        : tokens[1] === "list" ? targetList()
-                        : tokens[1] === "remove" ? targetRemove(tokens[2])
-                        : undefined);
-                if (text === undefined && !["status", "jobs", "transcript"].includes(sub)) text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name>";
-            } catch (error) {
+                if (sub === "status")
+                    text = await statusCommand(tracker, () => selfIdentity(), () => remoteOwner === "native" ? "native remote tool (this omp ships its own)" : remoteOwner === "plugin" ? "registered by this plugin" : remoteOwner, trackingLabel, cronOwner);
+                else if (sub === "jobs")
+                    text = pluginTracks() ? tracker.list() : await nativeJobsList(ctx.sessionManager?.getSessionId?.() || "");
+                else if (sub === "transcript")
+                    text = await transcriptCommand(tracker, tokens[1], ctx);
+                else if (sub === "cron")
+                    text = await cronCommand(String(args || "").trim().replace(/^cron\b/, ""), ctx);
+                else if (sub === "hub" || sub === "target")
+                    text = hubAdminRefusal(sub === "target" ? `target ${tokens[1] || ""}`.trim() : sub, resolveEndpoint())
+                        ?? (sub === "hub" ? await hubCommand(tokens[1])
+                            : tokens[1] === "add" ? await targetAdd(tokens.slice(2), resolveEndpoint())
+                                : tokens[1] === "list" ? targetList()
+                                    : tokens[1] === "remove" ? targetRemove(tokens[2])
+                                        : undefined);
+                if (text === undefined && !["status", "jobs", "transcript"].includes(sub))
+                    text = "Usage: /supervisor status | /supervisor jobs | /supervisor transcript <job> | /supervisor cron add <schedule> [--to target] -- <prompt> | /supervisor cron list|show|history|pause|resume|run|rm <id> | /supervisor hub [listenHost] | /supervisor target add <name> <sshHost> [--os linux|darwin|windows] | /supervisor target list | /supervisor target remove <name>";
+            }
+            catch (error) {
                 text = `/supervisor ${sub} failed: ${errorMessage(error)}`;
             }
-            if (text === undefined) return;
-            if (ctx.hasUI) pi.sendMessage({ customType: COMMAND_MESSAGE_TYPE, content: text, display: true, ...(sub === "transcript" ? { excludeFromContext: true } : {}) });
-            else process.stdout.write(`${text}\n`);
+            if (text === undefined)
+                return;
+            if (ctx.hasUI)
+                pi.sendMessage({ customType: COMMAND_MESSAGE_TYPE, content: text, display: true, ...(sub === "transcript" ? { excludeFromContext: true } : {}) });
+            else
+                process.stdout.write(`${text}\n`);
         },
     });
     pi.on("agent_start", () => onTurn(true));
@@ -2143,7 +2367,8 @@ export default function supervisorAgent(pi) {
         onAgentEnd = () => { };
         onTurn = () => { };
         ensureSessionTools();
-        if (pluginTracks()) tracker.start(ctx);
+        if (pluginTracks())
+            tracker.start(ctx);
         if (!ctx.hasUI && process.env.SUPERVISOR_AGENT_FORCE !== "1")
             return;
         if (process.env.SUPERVISOR_BOOTSTRAP !== "0" && resolveEndpoint().mode === "hub-local") {
@@ -2154,7 +2379,8 @@ export default function supervisorAgent(pi) {
                     if (!wasRunning && ctx.hasUI)
                         ctx.ui?.notify?.("Supervisor service started. The remote tool works now.", "info");
                 }
-            } catch { }
+            }
+            catch { }
         }
         if (generation !== currentGeneration)
             return;
@@ -2209,8 +2435,11 @@ export default function supervisorAgent(pi) {
         const schedule = (fn, delay) => {
             if (stopped || registrationBlocked)
                 return;
-            const timer = ctx.setTimeout(async () => { timers.delete(timer); if (!stopped && !registrationBlocked)
-                await fn(); }, delay);
+            const timer = ctx.setTimeout(async () => {
+                timers.delete(timer);
+                if (!stopped && !registrationBlocked)
+                    await fn();
+            }, delay);
             timers.add(timer);
         };
         const api = async (method, urlPath, token, body) => {
@@ -2421,7 +2650,7 @@ export default function supervisorAgent(pi) {
                 return { outcome };
             }
         };
-        const serially = work => (injectChain = injectChain.then(work, work));
+        const serially = (work) => { const next = injectChain.then(work, work); injectChain = next; return next; };
         const injectOne = async (delivery) => {
             const idle = ctx.isIdle?.() ?? true;
             const result = inject(delivery, idle);

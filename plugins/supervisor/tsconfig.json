@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2024",
+      "DOM"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": [
+      "node"
+    ],
+    "skipLibCheck": true,
+    "noEmitOnError": true,
+    "outDir": "dist-client",
+    "rootDir": "client",
+    "newLine": "lf"
+  },
+  "include": [
+    "client/*"
+  ]
+}

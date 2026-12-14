@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Generated from plugins/supervisor/client by npm run build:client.
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";

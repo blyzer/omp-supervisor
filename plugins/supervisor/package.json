@@ -3,6 +3,17 @@
   "version": "0.7.2",
   "private": true,
   "omp": {
-    "extensions": ["extensions/supervisor-agent.js"]
+    "extensions": [
+      "extensions/supervisor-agent.js"
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build:client": "tsc && node scripts/distribute.mjs",
+    "check:client": "tsc && node scripts/distribute.mjs --check",
+    "test:client": "bun test ./src/client"
   }
 }
