@@ -122,6 +122,8 @@ The plugin registers a `remote` tool with 18 operations mapped to the Supervisor
 | Live sessions | `list`, `agent`, `prompt` | `list` lists registered `agt_` sessions and running steerable jobs. `agent` inspects one session. `prompt` sends a message to an `agt_` agent. |
 | Saved transcripts | `sessions`, `session` | `sessions` searches saved local `omp` sessions. `session` reads one conversation by `sessionId`. |
 
+At session start the plugin checks the OMP tool catalog for `cron`. If another tool owns that name, the plugin keeps it and leaves `/supervisor cron` available for hub schedules. Check `/supervisor status` for ownership. Older hosts without a catalog keep automatic registration.
+
 If your `omp` build already provides a native `remote` tool, the plugin leaves it in place and disables its own job tracker so jobs are not tracked twice. In that case, `/supervisor jobs` reads this session's jobs directly from the hub.
 
 ### Live tracking and transcripts

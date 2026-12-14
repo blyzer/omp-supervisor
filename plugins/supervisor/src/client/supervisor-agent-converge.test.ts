@@ -34,7 +34,7 @@ function writeConnection(value) {
 
 const mcpText = (id, value) => Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
 
-function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true } = {}) {
+function harness({ nativeRemote = true, nativeCron = false, settings = {}, jobs = [], healthy = true } = {}) {
   const hooks = new Map(), timers = new Map(), calls = [], tools = [], commands = new Map(), notifications = [], widgets = [], entriesRead = [];
   let next = 0;
   const ctx = {
@@ -53,7 +53,7 @@ function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true
     registerCommand: (name, spec) => commands.set(name, spec),
     registerTool: tool => tools.push(tool.name),
     typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
-    getAllTools: () => (nativeRemote ? [{ name: "read" }, { name: "remote" }] : [{ name: "read" }]),
+    getAllTools: () => [{ name: "read" }, ...(nativeRemote ? [{ name: "remote" }] : []), ...(nativeCron ? [{ name: "cron" }] : [])],
     pi: { settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } },
     sendUserMessage() {}, sendMessage: message => sent.push(message), appendEntry() {},
   };
@@ -67,6 +67,7 @@ function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true
     if (u.pathname.endsWith("/mcp")) {
       const body = JSON.parse(options.body);
       if (body.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
+      if (body.params?.name === "cron") return mcpText(body.id, { crons: [] });
       if (body.params?.name === "jobs") {
         const offset = body.params.arguments.offset ?? 0;
         const page = jobs.slice(offset, offset + body.params.arguments.limit);
@@ -253,5 +254,17 @@ test("MCP on the hub origin carries the bearer when no separate endpoint is set"
     const mcp = h.calls.find(call => call.path === "/mcp");
     expect(mcp.url).toBe("https://hub.example.test/mcp");
     expect(mcp.options.headers.Authorization).toBe("Bearer conn-token");
+  } finally { await h.stop(); }
+});
+
+test("existing cron leaves the Supervisor command and remote registration independent", async () => {
+  writeConnection({ url: "https://hub.example.test", token: "conn-token" });
+  const h = harness({ nativeRemote: false, nativeCron: true });
+  try {
+    await h.start();
+    expect(h.tools).toEqual(["remote"]);
+    expect(await h.run("status")).toContain("cron tool: provided by host or another extension");
+    await h.run("cron list");
+    expect(h.calls.some(c => c.path === "/mcp" && JSON.parse(c.options.body).params?.name === "cron")).toBe(true);
   } finally { await h.stop(); }
 });

@@ -1994,7 +1994,7 @@ async function hubCommand(listenArg) {
     return out.join("\n");
 }
 
-async function statusCommand(tracker, identity, remoteOwner, trackingLabel) {
+async function statusCommand(tracker, identity, remoteOwner, trackingLabel, cronOwner) {
     const endpoint = resolveEndpoint();
     const out = [
         `Supervisor client ${SUPERVISOR_PLUGIN_VERSION} (${RUNS_AS_PLUGIN ? "plugin" : "loose extension"})`,
@@ -2024,6 +2024,7 @@ async function statusCommand(tracker, identity, remoteOwner, trackingLabel) {
         out.push("bootstrap: off (client of a remote hub: no local service, no binary download)");
     }
     out.push(`registered agent: ${identity().agentId || "not registered"}`);
+    out.push(`cron tool: ${cronOwner}`);
     out.push(`remote tool: ${remoteOwner()}`);
     out.push(`job tracking: ${trackingLabel()}`);
     return out.join("\n");
@@ -2042,20 +2043,30 @@ export default function supervisorAgent(pi) {
     ompSupervisorMcpUrl = () => readOmpSupervisorMcpUrl(pi);
     ompCallerModelPolicy = ctx => readCallerModelPolicy(pi, ctx);
     const tracker = createJobTracker(pi);
-    pi.registerTool(createCronTool(pi));
+    // Older hosts expose no catalog. Keep their eager registration behavior.
+    let cronOwner = "not registered yet";
+    const registerCron = () => {
+        pi.registerTool(createCronTool(pi));
+        cronOwner = "registered by this plugin";
+    };
+    if (typeof pi.getAllTools !== "function") registerCron();
     let stopCurrent = async () => { };
     let onAgentEnd = () => { };
     let onTurn = () => { };
     let selfIdentity = () => ({ agentId: "", sessionId: "" });
     let generation = 0;
     let remoteOwner = "not registered yet";
-    const ensureRemoteTool = () => {
+    const ensureSessionTools = () => {
         if (remoteOwner === "plugin" || remoteOwner === "native") return;
         let tools;
         try {
             tools = pi.getAllTools();
         } catch {
             return;
+        }
+        if (cronOwner === "not registered yet") {
+            if (tools.some(tool => tool?.name === "cron")) cronOwner = "provided by host or another extension";
+            else registerCron();
         }
         if (tools.some(tool => tool?.name === "remote")) {
             remoteOwner = "native";
@@ -2076,7 +2087,7 @@ export default function supervisorAgent(pi) {
             const sub = tokens[0] || "status";
             let text;
             try {
-                if (sub === "status") text = await statusCommand(tracker, () => selfIdentity(), () => remoteOwner === "native" ? "native remote tool (this omp ships its own)" : remoteOwner === "plugin" ? "registered by this plugin" : remoteOwner, trackingLabel);
+                if (sub === "status") text = await statusCommand(tracker, () => selfIdentity(), () => remoteOwner === "native" ? "native remote tool (this omp ships its own)" : remoteOwner === "plugin" ? "registered by this plugin" : remoteOwner, trackingLabel, cronOwner);
                 else if (sub === "jobs") text = pluginTracks() ? tracker.list() : await nativeJobsList(ctx.sessionManager?.getSessionId?.() || "");
                 else if (sub === "transcript") text = await transcriptCommand(tracker, tokens[1], ctx);
                 else if (sub === "cron") text = await cronCommand(String(args || "").trim().replace(/^cron\b/, ""), ctx);
@@ -2131,7 +2142,7 @@ export default function supervisorAgent(pi) {
             return;
         onAgentEnd = () => { };
         onTurn = () => { };
-        ensureRemoteTool();
+        ensureSessionTools();
         if (pluginTracks()) tracker.start(ctx);
         if (!ctx.hasUI && process.env.SUPERVISOR_AGENT_FORCE !== "1")
             return;
