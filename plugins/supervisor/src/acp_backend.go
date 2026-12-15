@@ -55,6 +55,8 @@ func newACPBackend(kind, alias string, options map[string]any) (*selfHostedBacke
 	if err != nil {
 		return nil, err
 	}
+
+	b.steerMode = steerModeFollowUp
 	return b, nil
 }
 
@@ -245,6 +247,7 @@ func (p *acpProtocol) openSession(ctx context.Context, s *agentSession, resumeID
 		}
 		resp.SessionID = resumeID
 	case p.init.AgentCapabilities.LoadSession:
+
 		s.mu.Lock()
 		s.replaying = true
 		s.mu.Unlock()
@@ -278,6 +281,7 @@ func (p *acpProtocol) openSession(ctx context.Context, s *agentSession, resumeID
 	s.mu.Lock()
 	model := s.model
 	s.mu.Unlock()
+
 	offered := resp.Models != nil || configCurrent(resp.ConfigOptions, "model") != ""
 	if model != "" && (resumeID == "" || offered) {
 		return p.selectModel(ctx, s, &resp, model)

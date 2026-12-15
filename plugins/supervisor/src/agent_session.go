@@ -31,14 +31,19 @@ type selfHostedState struct {
 
 type agentProtocol interface {
 	tagged() bool
+
 	initialize(ctx context.Context, s *agentSession) error
+
 	openSession(ctx context.Context, s *agentSession, resumeID string) error
+
 	runTurn(s *agentSession, text string)
+
 	steerTurn(ctx context.Context, s *agentSession, text string) (bool, error)
 	interrupt(ctx context.Context, s *agentSession) error
 	closeSession(ctx context.Context, s *agentSession)
 	onRequest(s *agentSession, method string, params json.RawMessage) (any, *rpcWireError)
 	onNotify(s *agentSession, method string, params json.RawMessage)
+
 	list(ctx context.Context, s *agentSession, what string, args map[string]any) (any, error)
 }
 
@@ -52,16 +57,24 @@ type selfHostedBackend struct {
 	models       []string
 	pollInterval time.Duration
 	idleTimeout  time.Duration
+
 	tokenCommand string
 	tokenEnv     string
 	opts         map[string]any
 	newProtocol  func(b *selfHostedBackend) agentProtocol
 	launch       agentLauncher
+
+	steerMode string
 }
 
 func (b *selfHostedBackend) Kind() string                { return b.kind }
 func (b *selfHostedBackend) PollInterval() time.Duration { return b.pollInterval }
 func (b *selfHostedBackend) Models() []string            { return append([]string(nil), b.models...) }
+
+func (b *selfHostedBackend) Capabilities() backendCaps {
+	return backendCaps{Steer: true, Resume: true, Cancel: true, Events: true, SteerMode: b.steerMode}
+}
+
 func (b *selfHostedBackend) Inventories() []string {
 	return []string{"sessions", "models", "live"}
 }
@@ -74,12 +87,13 @@ func (b *selfHostedBackend) option(key string) string {
 }
 
 type agentSession struct {
-	b         *selfHostedBackend
-	key       string
-	proto     agentProtocol
-	link      *agentLink
-	rpc       *lineRPC
-	cwd       string
+	b     *selfHostedBackend
+	key   string
+	proto agentProtocol
+	link  *agentLink
+	rpc   *lineRPC
+	cwd   string
+
 	effort    string
 	requested bool
 
@@ -103,7 +117,9 @@ type agentSession struct {
 	queue      []string
 	closed     bool
 	idle       *time.Timer
-	replaying  bool
+
+	replaying bool
+
 	effortNote string
 }
 
@@ -511,6 +527,7 @@ func (b *selfHostedBackend) begin(ctx context.Context, resumeID string, spec bac
 	if err != nil {
 		return nil, backendSnapshot{}, err
 	}
+
 	model, effort, _ := parseModelAndThinking(strings.TrimSpace(spec.Model), strings.TrimSpace(spec.Thinking))
 	if model == "" {
 		model = b.defaultModel

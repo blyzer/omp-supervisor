@@ -24,13 +24,18 @@ type backendUsage struct {
 }
 
 type backendSnapshot struct {
-	Status    string
-	Detail    string
+	Status string
+
+	Detail string
+
 	SessionID string
-	Model     string
-	Report    string
-	Fields    map[string]any
-	Usage     *backendUsage
+
+	Model string
+
+	Report string
+
+	Fields map[string]any
+	Usage  *backendUsage
 }
 
 type backendEvent struct {
@@ -41,26 +46,36 @@ type backendEvent struct {
 }
 
 type backendSpawnSpec struct {
-	JobID    string
-	Prompt   string
-	Model    string
-	Title    string
-	CWD      string
+	JobID  string
+	Prompt string
+	Model  string
+	Title  string
+	CWD    string
+
 	Thinking string
-	Options  map[string]any
+
+	Options map[string]any
 }
 
 type agentBackend interface {
 	Kind() string
+
 	PollInterval() time.Duration
+
 	Models() []string
 	Spawn(ctx context.Context, spec backendSpawnSpec) (json.RawMessage, backendSnapshot, error)
+
 	Resume(ctx context.Context, sessionID string, spec backendSpawnSpec) (json.RawMessage, backendSnapshot, error)
+
 	Refresh(ctx context.Context, state json.RawMessage) (json.RawMessage, backendSnapshot, []backendEvent, error)
 	Steer(ctx context.Context, state json.RawMessage, message string) (json.RawMessage, backendSnapshot, error)
+
 	Result(ctx context.Context, state json.RawMessage) (json.RawMessage, backendSnapshot, map[string]any, error)
+
 	Cancel(ctx context.Context, state json.RawMessage) (json.RawMessage, backendSnapshot, error)
+
 	List(ctx context.Context, what string, args map[string]any) (any, error)
+
 	Inventories() []string
 }
 
@@ -227,11 +242,17 @@ func implicitBackendViews(targets map[string]remoteMachine) []machineView {
 }
 
 type backendCaps struct {
-	Steer  bool `json:"steer"`
-	Resume bool `json:"resume"`
-	Cancel bool `json:"cancel"`
-	Events bool `json:"events"`
+	Steer     bool   `json:"steer"`
+	Resume    bool   `json:"resume"`
+	Cancel    bool   `json:"cancel"`
+	Events    bool   `json:"events"`
+	SteerMode string `json:"steerMode,omitempty"`
 }
+
+const (
+	steerModeTurn     = "steer"
+	steerModeFollowUp = "follow_up"
+)
 
 type backendCapabilityReporter interface {
 	Capabilities() backendCaps
@@ -484,6 +505,7 @@ func (s *JobStore) refreshBackendJob(ctx context.Context, j *Job, b agentBackend
 		return true
 	}
 	j.mu.Unlock()
+
 	change := ""
 	if snap.Status != "" && snap.Status != "running" {
 		change = snap.Status
@@ -547,7 +569,7 @@ func (s *JobStore) finishBackendJob(j *Job, schedules *ScheduleStore) {
 	j.mu.Unlock()
 	s.save(j)
 	notifyCompletionWebhooks(j)
-	if schedules != nil {
+	if schedules != nil || globalCrons != nil {
 		schedules.onJobTerminal(j.ID)
 	}
 }
@@ -767,7 +789,7 @@ func cancelBackendJob(ctx context.Context, j *Job) (map[string]any, error) {
 	if wasRunning {
 		appendBackendEvents(logPath, nil, "canceled")
 		notifyCompletionWebhooks(j)
-		if globalSchedules != nil {
+		if globalSchedules != nil || globalCrons != nil {
 			globalSchedules.onJobTerminal(j.ID)
 		}
 	}

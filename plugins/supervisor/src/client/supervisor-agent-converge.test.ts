@@ -8,7 +8,7 @@ import supervisorAgent from "./supervisor-agent.extension.js";
 // tracker unregistered, hub-admin commands refuse on clients, and URL/token
 // resolution keeps its order. A build with a default hub never bootstraps; a
 // build without one (DEFAULT_HUB_URL = "") bootstraps only its own local hub.
-const DEFAULT_HUB_URL = /const DEFAULT_HUB_URL = "([^"]*)";/.exec(readFileSync(new URL("./supervisor-agent.extension.js", import.meta.url), "utf8"))[1];
+const DEFAULT_HUB_URL = /(?:const|var) DEFAULT_HUB_URL = "([^"]*)";/.exec(readFileSync(new URL("./supervisor-agent.extension.js", import.meta.url), "utf8"))[1];
 
 const originalFetch = globalThis.fetch;
 const envKeys = ["HOME", "USERPROFILE", "SUPERVISOR_URL", "SUPERVISOR_TOKEN", "SUPERVISOR_AGENT_FORCE", "SUPERVISOR_MACHINE", "SUPERVISOR_MCP_URL", "SUPERVISOR_BOOTSTRAP"];
@@ -34,7 +34,7 @@ function writeConnection(value) {
 
 const mcpText = (id, value) => Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
 
-function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true } = {}) {
+function harness({ nativeRemote = true, nativeCron = false, settings = {}, jobs = [], healthy = true } = {}) {
   const hooks = new Map(), timers = new Map(), calls = [], tools = [], commands = new Map(), notifications = [], widgets = [], entriesRead = [];
   let next = 0;
   const ctx = {
@@ -53,7 +53,7 @@ function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true
     registerCommand: (name, spec) => commands.set(name, spec),
     registerTool: tool => tools.push(tool.name),
     typebox: { Type: new Proxy({}, { get: () => (...args) => ({ args }) }) },
-    getAllTools: () => (nativeRemote ? [{ name: "read" }, { name: "remote" }] : [{ name: "read" }]),
+    getAllTools: () => [{ name: "read" }, ...(nativeRemote ? [{ name: "remote", sourceInfo: { source: "builtin" } }] : []), ...(nativeCron ? [{ name: "cron" }] : [])],
     pi: { settings: { getGlobalSettings: () => settings, getProjectSettings: () => ({}) } },
     sendUserMessage() {}, sendMessage: message => sent.push(message), appendEntry() {},
   };
@@ -67,6 +67,7 @@ function harness({ nativeRemote = true, settings = {}, jobs = [], healthy = true
     if (u.pathname.endsWith("/mcp")) {
       const body = JSON.parse(options.body);
       if (body.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
+      if (body.params?.name === "cron") return mcpText(body.id, { crons: [] });
       if (body.params?.name === "jobs") {
         const offset = body.params.arguments.offset ?? 0;
         const page = jobs.slice(offset, offset + body.params.arguments.limit);
@@ -191,7 +192,7 @@ test("a native remote tool keeps the plugin tool and tracker off", async () => {
     expect(h.widgets).toHaveLength(0);
     const status = await h.run("status");
     expect(status).toContain("remote tool: native remote tool");
-    expect(status).toContain("job tracking: native omp tracker (plugin tracker off)");
+    expect(status).toContain("job tracking: plugin tracker off");
     expect(status).toContain("bootstrap: off");
   } finally { await h.stop(); }
 });
@@ -254,4 +255,49 @@ test("MCP on the hub origin carries the bearer when no separate endpoint is set"
     expect(mcp.url).toBe("https://hub.example.test/mcp");
     expect(mcp.options.headers.Authorization).toBe("Bearer conn-token");
   } finally { await h.stop(); }
+});
+
+test("existing cron leaves the Supervisor command and remote registration independent", async () => {
+  writeConnection({ url: "https://hub.example.test", token: "conn-token" });
+  const h = harness({ nativeRemote: false, nativeCron: true });
+  try {
+    await h.start();
+    expect(h.tools).toEqual(["remote"]);
+    expect(await h.run("status")).toContain("cron tool: provided by host or another extension");
+    await h.run("cron list");
+    expect(h.calls.some(c => c.path === "/mcp" && JSON.parse(c.options.body).params?.name === "cron")).toBe(true);
+  } finally { await h.stop(); }
+});
+
+test("explicit supervisor mode preserves both existing tools and disables tracking", async () => {
+  writeConnection({url:"https://hub.example.test", token:"test"});
+  const settings = {supervisor:{features:{remote:"supervisor", cron:"supervisor", tracking:"disabled"}}};
+  const h = harness({ nativeCron: true, settings });
+  try {
+    await h.start();
+    expect(h.tools).toEqual(["supervisor_cron","supervisor_remote"]);
+    expect(h.entriesRead).toHaveLength(0);
+    expect(await h.run("status")).toContain("job tracking: plugin tracker off");
+  } finally { await h.stop(); }
+});
+
+test("disabled and native-only modes do not install substitutes", async () => {
+  writeConnection({url:"https://hub.example.test", token:"test"});
+  const h = harness({nativeRemote:false, settings:{supervisor:{features:{remote:"native",cron:"disabled"}}}});
+  try {
+    await h.start();
+    expect(h.tools).toEqual([]);
+    expect(await h.run("status")).toContain("compatible active native tool required");
+  } finally { await h.stop(); }
+});
+
+test("on-demand local sessions do not start a hub until the first explicit operation", async () => {
+  process.env.SUPERVISOR_BOOTSTRAP = "on-demand";
+  const h = harness({nativeRemote:false});
+  try {
+    await h.start();
+    expect(h.calls).toHaveLength(0);
+    await h.run("cron list");
+    expect(h.calls.map(c => c.path)).toEqual(["/health","/mcp"]);
+  } finally {await h.stop();}
 });

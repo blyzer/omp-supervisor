@@ -288,6 +288,13 @@ func handleAgent(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 					"note":     "registration dropped and its agent token invalidated; the client must register again",
 				})
 			}
+			if rid := getStringArg(args, "request_id", ""); rid != "" {
+				d := globalAgents.findDelivery(ag.ID, rid)
+				if ag.ID != ref || d == nil || d.Mode != "ask" {
+					return mcp.NewToolResultError("no retained consultation for this agent"), nil
+				}
+				return jsonToolResult(map[string]any{"request": projectDelivery(d, defaultMaxChars, false)})
+			}
 			return jsonToolResult(agentDetail(ag, now, args))
 		}
 	}
@@ -512,7 +519,14 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 	if text == "" {
 		return mcp.NewToolResultError("text is required (message and prompt are accepted aliases)"), nil
 	}
-	mode, err := normalizeDeliveryMode(getStringArg(args, "mode", "steer"))
+	mode := getStringArg(args, "mode", "steer")
+	if mode == "ask" {
+		if source == nil || !strings.HasPrefix(ref, "agt_") {
+			return mcp.NewToolResultError("ask requires an exact registered agent ID and agent source"), nil
+		}
+	} else {
+		mode, err = normalizeDeliveryMode(mode)
+	}
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -520,6 +534,9 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 	senderSession := strings.TrimSpace(getStringArg(args, "sender_session_id", ""))
 
 	if job := findJobForAgentRef(ref); job != nil {
+		if mode == "ask" {
+			return mcp.NewToolResultError("jobs cannot answer consultations"), nil
+		}
 		job.mu.RLock()
 		targetSession := job.SessionID
 		job.mu.RUnlock()
@@ -541,10 +558,13 @@ func handleAgentPrompt(ctx context.Context, request mcp.CallToolRequest, allowGr
 
 	var ag *Agent
 	if globalAgents != nil {
-		ag = globalAgents.resolve(ref, !isGrokPeerID(ref))
+		ag = globalAgents.resolve(ref, mode != "ask" && !isGrokPeerID(ref))
+		if mode == "ask" && ag != nil && ag.ID != ref {
+			ag = nil
+		}
 	}
 	if ag == nil {
-		if allowGrok {
+		if allowGrok && mode != "ask" {
 			peer, err := resolveGrokPeer(ref)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil

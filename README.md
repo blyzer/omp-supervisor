@@ -25,20 +25,69 @@ Three concepts stay separate across every tool:
 
 ## Install
 
+### Using the fork hub
+
+For retryable launches, use this branch's Go hub. From a checkout with Go 1.23+ and Node.js installed, run the following before opening OMP.
+
+```sh
+cd plugins/supervisor
+npm run build:hub
+```
+
+This installs a platform-specific binary under `~/.omp/supervisor/bin/`. A running service is left alone. Check `/supervisor status` for the connected distribution and confirmed retry support. Restart your existing hub separately when ready to switch binaries.
+
+Local bootstrap selects an absolute `SUPERVISOR_BINARY` path first. Otherwise it uses the locally built fork unless you explicitly select a GitHub release repository with `SUPERVISOR_RELEASE_REPO=owner/repo`. Without either, ordinary jobs can use the upstream Xytronix v0.7.2 release. The downloaded binary cache includes repository, version and platform. A custom release must provide matching v0.7.2 assets and SHA256SUMS.
+
+The client checks the caller's `capabilities` response before every keyed spawn or schedule. An unavailable, denied or incompatible response stops the launch. Ordinary unkeyed calls still work on older hubs. Hub discovery includes implementation identity, per-operation permissions and readiness, plus per-action cron permissions. Target availability and resource limits still depend on the selected machine.
+
+### Choosing tools
+
+Set global OMP settings or override them at startup with `SUPERVISOR_FEATURE_REMOTE`, `SUPERVISOR_FEATURE_CRON` and `SUPERVISOR_FEATURE_TRACKING`.
+
+```json
+{"supervisor":{"features":{"remote":"auto","cron":"supervisor","tracking":"disabled"}}}
+```
+
+- `auto` keeps existing names and fills gaps. Status reports inactive tools and incompatible schemas. A name alone never establishes native ownership.
+- `native` requires a built-in tool. The plugin reports a missing or incompatible provider without registering a substitute.
+- `supervisor` requests the plugin tool. If the name is occupied, the plugin uses `supervisor_remote` or `supervisor_cron` unless that alias is occupied too.
+- `disabled` suppresses that plugin tool. Existing host tools and the explicit `/supervisor cron` command remain available.
+- Tracking accepts `auto` (only for plugin-owned jobs) or `disabled` (read results by job ID). Restart OMP after changing these settings.
+
+### Startup and shared services
+
+Client settings apply to one installation. To defer local startup until an explicit Supervisor operation, set `SUPERVISOR_BOOTSTRAP=on-demand`. The default local endpoint then operates in tool-only mode. It skips interactive enrollment and inbox polling. Concurrent calls share one startup attempt. Status and discovery probes never start a process. Keep the default for interactive agent registration. An explicitly configured remote hub stays external.
+
+Fabric's direct provider connects to an existing hub over MCP. A local Fabric session or resident agent can run without this plugin. Startup through the plugin is triggered by its own tools, not by an independent MCP client.
+
+Set `SUPERVISOR_DISABLED_SERVICES` **on the Go hub** before startup to skip optional services across all clients. For example, `SUPERVISOR_DISABLED_SERVICES=cron,schedule,grok_asks,retention` keeps durable keyed launches and completion delivery. Unset means all services are enabled. Unknown names fail startup. Restart the hub to apply changes.
+
+| Name | Effect while disabled |
+| --- | --- |
+| `cron` | Skip cron storage, ticker and tool registration |
+| `schedule` | Skip the follow-up store, recovery and tool. Cron still receives job completion events |
+| `grok_asks` | Skip the pending Grok ask store |
+| `retention` | Skip the startup and periodic capture retention worker |
+| `idempotency` | Skip the deduplication store and reject keyed launches |
+| `callbacks` | Skip the completion outbox worker and refuse new completion requests |
+
+Discovery reports the flags under `services`. Check operation readiness and caller permissions separately. Jobs and the agent registry remain core services. These switches do not shrink the binary. Existing state files remain on disk. Drain pending work before disabling services, including schedules that need callbacks. Re-enabling can reconcile overdue work according to the saved schedule or cron policy.
+
 ### Plugin install
 
 Install the plugin inside `omp`:
 
 ```sh
-omp plugin marketplace add Xytronix/omp-supervisor
+omp plugin marketplace add blyzer/omp-supervisor
 omp plugin install omp-supervisor@omp-supervisor
 ```
 
-For single-host use, no extra configuration is required. On your first interactive session, the extension downloads the `supervisor` binary for your platform (`linux`, `darwin`, or `windows` on `amd64` or `arm64`), verifies its checksum against the release `SHA256SUMS`, starts the service on `127.0.0.1:18200`, and writes `~/.omp/agent/supervisor-connection.json`. Later sessions reuse the running service and restart it if it stops.
+When using release bootstrap, the first interactive session downloads the `supervisor` binary for your platform (`linux`, `darwin`, or `windows` on `amd64` or `arm64`), verifies its checksum against the release `SHA256SUMS`, starts the service on `127.0.0.1:18200`, and writes `~/.omp/agent/supervisor-connection.json`. Later sessions reuse the running service and restart it if it stops.
 
 - Set `SUPERVISOR_BOOTSTRAP=0` to disable automatic binary download and local startup.
 - Headless sessions (print mode, RPC mode, and subagents) skip bootstrap and agent registration unless `SUPERVISOR_AGENT_FORCE=1` is set.
 - If a standalone extension already exists at `~/.omp/agent/extensions/supervisor-agent.js`, the plugin stays inactive and displays a warning so the session is not registered twice. Delete that file or uninstall the plugin to keep one copy.
+- The plugin does not mount the Supervisor MCP server into sessions: the `remote` and `cron` tools cover its operations over HTTP. To call the raw MCP tools anyway, add `<SUPERVISOR_URL>/mcp` to your own `omp` MCP configuration.
 
 ### Server binary
 
@@ -121,6 +170,8 @@ The plugin registers a `remote` tool with 18 operations mapped to the Supervisor
 | Live sessions | `list`, `agent`, `prompt` | `list` lists registered `agt_` sessions and running steerable jobs. `agent` inspects one session. `prompt` sends a message to an `agt_` agent. |
 | Saved transcripts | `sessions`, `session` | `sessions` searches saved local `omp` sessions. `session` reads one conversation by `sessionId`. |
 
+At session start the plugin checks the OMP tool catalog for `cron`. If another tool owns that name, the plugin keeps it and leaves `/supervisor cron` available for hub schedules. Check `/supervisor status` for ownership. Older hosts without a catalog keep automatic registration.
+
 If your `omp` build already provides a native `remote` tool, the plugin leaves it in place and disables its own job tracker so jobs are not tracked twice. In that case, `/supervisor jobs` reads this session's jobs directly from the hub.
 
 ### Live tracking and transcripts
@@ -139,6 +190,20 @@ The session stores only job IDs, wave names, and event cursors, so resuming a se
 - **Mid-run steering:** `steer` (alias `message`) delivers input to a running RPC job. Set `mode` to `steer` (default, interrupts the current turn), `aside` (lands at a step boundary without aborting the active tool batch), or `follow_up` (runs when the agent would otherwise finish). Print-mode jobs and jobs whose hub restarted cannot be steered mid-run.
 - **Continuing finished jobs:** Sending `steer` or `message` to a finished `omp` job (`done`, `error`, or `canceled`) launches a new job that resumes the original session (`-r`), inheriting machine, `cwd`, model selector, effort, tool limits, and `maxTime`. Sending to an older link in a continuation chain walks forward to the newest link.
 - **Deadlines and `extend`:** Remote `omp` jobs and agent backend jobs default to `maxTime: "6h"` (local `omp` jobs without `max_time` have no limit). Valid durations run from `1s` to `24h`. Use `extend` with `to` and either `maxTime` (new total limit from start, such as `8h`) or `add` (added to the current deadline, such as `2h`). When a deadline expires, the Supervisor aborts the job with status `error`, exit code `124`, and `termination_reason` set to `timed_out`.
+
+### Discovering hub features
+
+Call the MCP tool `capabilities` with `{}` before requesting a retryable launch.
+Allowlisted callers need the `capabilities` operation in their policy.
+For `protocolVersion: 1`, check `operations.run` or `operations.schedule`.
+Require `allowed`, `ready` and `idempotency_key` to all be true for that operation.
+If discovery is denied, missing or an unknown version, treat safe retries as unconfirmed.
+Use `machines` separately for target features. Launches still enforce machine and model policy.
+
+`completion.notify_on_completion` indicates support for completion requests.
+`completion.callback_webhooks_configured` means the hub parsed at least one
+`SUPERVISOR_CALLBACK_WEBHOOKS` entry. The launch validates the specific target.
+Discovery never contacts a receiver or lists target IDs, endpoints or credentials.
 
 ### Idempotent launches and completion callbacks
 
@@ -389,7 +454,7 @@ Without a policy file or machine `policy` blocks, every caller may use every too
 
 `policy.json` maps named callers to SHA-256 digests of secret caller tokens (`printf %s "$TOKEN" | sha256sum`). Clients send their token in one of two ways:
 
-- **`X-Supervisor-Caller-Token` header:** Set `SUPERVISOR_CALLER_TOKEN` or `caller_token` in `~/.omp/agent/supervisor-connection.json`. The plugin's `.mcp.json` forwards `SUPERVISOR_CALLER_TOKEN` automatically.
+- **`X-Supervisor-Caller-Token` header:** Set `SUPERVISOR_CALLER_TOKEN` or `caller_token` in `~/.omp/agent/supervisor-connection.json`. The `remote` and `cron` tools send it on every Supervisor call.
 - **`Authorization` bearer header (`Authorization: Bearer`):** If `X-Supervisor-Caller-Token` is absent, a bearer token whose SHA-256 matches a caller identifies that caller. Listing a registry enrollment token's hash identifies clients that authenticate with it.
 
 Requests without a recognized token are treated as `anonymous`. When `SUPERVISOR_MCP_AUTH` requires authentication, a recognized caller token also passes the `/mcp` bearer gate. Behind an MCP proxy or gateway, forward `X-Supervisor-Caller-Token` from the caller because identity is possession of the token, never the network hop. Treat caller tokens as secrets (`0600` files, private transport).
@@ -508,7 +573,7 @@ Use `remote` op `schedule` (MCP tool `schedule`) to queue a prompt that starts a
 
 ### Recurring jobs with `cron`
 
-The plugin registers the `cron` tool and `/supervisor cron`. Each cron run is a regular Supervisor job with its own `omp` session, visible in `jobs` and readable via `result`. Definitions live under `<SUPERVISOR_DATA_DIR>/crons` and full reports under `crons/reports/<cron_id>/<job_id>.md`, so schedules keep running after `omp` exits and resume after Supervisor restarts.
+The plugin registers the `cron` tool and `/supervisor cron`. Each cron run is a regular Supervisor job with its own `omp` session, visible in `jobs` and readable via `result`. Definitions live under `<SUPERVISOR_DATA_DIR>/crons` and full reports under `crons/reports/<cron_id>/<job_id>.md`, so schedules keep running after `omp` exits and resume after Supervisor restarts. Replies come back as compact lines (one per cron or run, report previews cut to 200 characters); the raw reply stays in the tool result's details.
 
 - **Schedule syntax:** `every 2m` or `every 1h30m` (minimum `1m`), `cron 0 9 * * 1-5` (5-field expression or `@hourly`, `@daily`, `@weekly`, `@monthly`), `at 2026-12-08T09:00:00Z`, `at 14:05`, or `in 2h`. Pass `tz` (IANA zone) for cron expressions and wall-clock times.
 - **Per-run options:** `cwd`, `machine`, `model`, `thinking`, `fallback`, `maxTime` (default `30m`, max `24h`), `tools`, `maxCost`, and `yolo`.
@@ -563,7 +628,7 @@ $env:SUPERVISOR_URL = "http://100.x.y.z:18200"
 $env:SUPERVISOR_TOKEN = (Get-Content "$HOME/.omp/supervisor/hub-token" -Raw).Trim()
 ```
 
-Environment variables reach `.mcp.json`, the `remote` tool, and agent registration. Putting `url` and `token` in `~/.omp/agent/supervisor-connection.json` also works because the plugin exports them during load. Any client whose `SUPERVISOR_URL` differs from its local hub address skips local bootstrap.
+Environment variables reach the `remote` and `cron` tools and agent registration. Putting `url` and `token` in `~/.omp/agent/supervisor-connection.json` also works: the plugin reads the file at session start and never exports it into `process.env`. Any client whose `SUPERVISOR_URL` differs from its local hub address skips local bootstrap.
 
 ### Authentication and token model
 
@@ -703,3 +768,48 @@ go build -o supervisor .
 ```
 
 Licensed under the [MIT License](LICENSE). Release binaries on the [releases](https://github.com/Xytronix/omp-supervisor/releases) page are built from the source in this repository.
+
+### Building the TypeScript clients
+
+Released clients ship as self-contained JavaScript. Installing the plugin or copying a client needs no compiler or npm dependencies.
+
+Edit the sources under `plugins/supervisor/client/`. From `plugins/supervisor`, run:
+
+```sh
+npm ci
+npm run build:client
+npm run check:client
+npm run test:client
+```
+
+The tests require Bun. The check compiles the sources and fails if any checked-in output differs. Commit the generated JavaScript alongside source changes.
+
+| Source | Shipped JavaScript |
+| --- | --- |
+| `client/supervisor-agent.ts` | `extensions/supervisor-agent.js` and `src/client/supervisor-agent.extension.js` |
+| `client/omp-supervisor-agent.mts` | `src/client/omp-supervisor-agent.mjs` |
+| `client/omp-rpc-host.mts` | `src/client/omp-rpc-host.mjs` |
+
+The build bundles local modules in memory using esbuild. Keep external runtime imports limited to Node built-ins so each file can still be deployed individually. The capability modules also pass a separate strict TypeScript check.
+
+## Explicit peer consultations
+
+Set `SUPERVISOR_ACCEPT_ASKS=1` on a receiving interactive OMP client before startup to advertise the `ask` capability and register `supervisor_answer`. The default is off. Choose a peer you trust to receive the question. The Go hub uses its existing agent queue and starts no additional service for registered consultations.
+
+Call the hub's `prompt` with an exact registered agent ID, agent source and your actual sender session ID.
+
+```json
+{
+  "agent_id": "agt_REPLACE_WITH_EXACT_ID",
+  "sender_session_id": "YOUR_SESSION_ID",
+  "source": { "kind": "agent", "from": "reviewer" },
+  "mode": "ask",
+  "text": "Which tests passed?",
+  "wait_for": "ack",
+  "wait_seconds": 10
+}
+```
+
+The receiving agent explicitly calls `supervisor_answer({ id, text })` using the delivery ID shown in its message. The bridge never forwards the whole turn as the peer reply. Ordinary agent messages still acknowledge delivery without returning an answer. A client can hold up to 64 pending questions per session. Ending the session clears unanswered client requests.
+
+If the response is queued or delivered, call `agent` with the same agent_id and the returned delivery_id as request_id. An acked request contains result. Lookup is limited to retained deliveries. Sending another prompt creates a separate delivery. The existing Grok webhook still uses its own request_id and grok_asks service. Model consultations through Fabric and OMP are independent of both hub paths.

@@ -298,6 +298,9 @@ func validateCompletionNotification(enabled bool, parentAgentID string, caller c
 	if !enabled {
 		return nil
 	}
+	if disabledServices["callbacks"] {
+		return fmt.Errorf("completion callbacks disabled")
+	}
 	route, _, err := resolveCompletionRoute(parentAgentID)
 	if err != nil {
 		return err

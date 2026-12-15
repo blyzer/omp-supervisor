@@ -567,6 +567,10 @@ func (r *AgentRegistry) enqueue(id, text, mode, from string, source *PromptSourc
 		r.mu.Unlock()
 		return nil, errUnknownAgent
 	}
+	if mode == "ask" && (source == nil || source.Kind != "agent" || !slices.Contains(ag.Capabilities, "ask")) {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("ask requires an agent source and a recipient with SUPERVISOR_ACCEPT_ASKS=1")
+	}
 	if mode == "aside" && !slices.Contains(ag.Capabilities, "aside") {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("agent %s lacks the aside capability; restart this session with the updated Supervisor bridge before sending aside input", id)
@@ -627,6 +631,17 @@ func (r *AgentRegistry) ack(ag *Agent, deliveryID, status, result, errText strin
 	for _, d := range ag.History {
 		if d.ID != deliveryID {
 			continue
+		}
+		if d.Mode == "ask" {
+			if !d.AckedAt.IsZero() {
+				if d.Result == result && d.Error == errText {
+					return nil
+				}
+				return fmt.Errorf("consultation already settled")
+			}
+			if status != "error" && errText == "" && strings.TrimSpace(result) == "" {
+				return fmt.Errorf("consultations require an explicit answer")
+			}
 		}
 		d.AckedAt = time.Now()
 		d.Result = result

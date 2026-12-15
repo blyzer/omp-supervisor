@@ -77,3 +77,32 @@ test("spawn and schedule forward the caller token, tools and the session's model
   const schedule = calls.find(call => call.name === "schedule");
   expect(schedule.args.caller_model_policy.models).toEqual({ "anthropic/claude-a": ["high"] });
 });
+
+test("keyed operations need an affirmative response for that exact operation", async () => {
+  const calls = [], hooks = new Map();
+  let tool, version = 2;
+  supervisorAgent({
+    registerTool(spec) { if (spec.name === "remote") tool = spec; },
+    getAllTools: () => [], registerCommand() {}, on: (event,fn) => hooks.set(event,fn),
+    typebox:{Type:new Proxy({}, { get: () => () => ({}) })},
+    pi:{settings:{getGlobalSettings:()=>({supervisor:{features:{tracking:"disabled"}}})}},
+  });
+  const ctx = {hasUI:false, sessionManager:{getSessionId:()=>"sess"}};
+  globalThis.fetch = async (_url,options) => {
+    const {params,id} = JSON.parse(options.body);
+    calls.push(params.name);
+    const payload = params.name === "capabilities"
+      ? {protocolVersion:version, operations:{run:{allowed:true, ready:true, idempotency_key:true}}}
+      : {job_id:"sub_test",status:"running"};
+    return Response.json({id,jsonrpc:"2.0",result:{content:[{type:"text",text:JSON.stringify(payload)}]}});
+  };
+  await hooks.get("session_start")({},ctx);
+  const launch = (op) => tool.execute("x",{op, message:"test", to:"sub_test",idempotencyKey:"test-key"},undefined,undefined,ctx);
+  expect((await launch("spawn")).isError).toBe(true);
+  version = 1;
+  expect((await launch("schedule")).isError).toBe(true);
+  const receipt = await launch("spawn");
+  expect(receipt.content[0].text).toContain("Tracking disabled");
+  expect(calls).toEqual(["capabilities","capabilities","capabilities","run"]);
+  await hooks.get("session_shutdown")();
+});

@@ -12,6 +12,7 @@ import (
 )
 
 type codexFake struct {
+	finishSteered <-chan struct{}
 	*fakeAgent
 	mu        sync.Mutex
 	turnN     int
@@ -133,6 +134,9 @@ func (c *codexFake) playTurn(conn *fakeConn, thread, turn, text string, steer ch
 	status := "completed"
 	if steer != nil {
 		s, ok := <-steer
+		if ok && c.finishSteered != nil {
+			<-c.finishSteered
+		}
 		if ok {
 			text = s
 		} else {
@@ -221,6 +225,9 @@ func TestCodexAppServerTurnLifecycle(t *testing.T) {
 
 func TestCodexAppServerSteerAndInterrupt(t *testing.T) {
 	c := newCodexFake(t)
+	// Hold completion until the test has observed the in-flight steer acknowledgement.
+	finish := make(chan struct{})
+	c.finishSteered = finish
 	b := testCodexBackend(t, c, map[string]any{"approvals": "accept"})
 	state, _, err := b.Spawn(context.Background(), backendSpawnSpec{JobID: "sub_cx2", Prompt: "GATE"})
 	if err != nil {
@@ -238,6 +245,7 @@ func TestCodexAppServerSteerAndInterrupt(t *testing.T) {
 		return s.proto.(*codexProtocol).turnID != ""
 	})
 	state, snap, err := b.Steer(context.Background(), state, "steered")
+	close(finish)
 	if err != nil || snap.Status != "running" {
 		t.Fatalf("steer = %+v, %v", snap, err)
 	}

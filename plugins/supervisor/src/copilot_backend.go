@@ -52,7 +52,7 @@ func (b *copilotBackend) PollInterval() time.Duration { return b.pollInterval }
 func (b *copilotBackend) Inventories() []string       { return append([]string(nil), copilotInventories...) }
 
 func (b *copilotBackend) Capabilities() backendCaps {
-	return backendCaps{Steer: true, Resume: true, Cancel: false, Events: true}
+	return backendCaps{Steer: true, Resume: true, Cancel: false, Events: true, SteerMode: steerModeFollowUp}
 }
 
 func (b *copilotBackend) Models() []string {

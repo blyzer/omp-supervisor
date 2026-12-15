@@ -1,0 +1,39 @@
+name: Supervisor
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  clients:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/supervisor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci
+      - run: npm run check:client
+      - run: npm run test:client
+      - name: Reject missing client sources even with stale outputs
+        run: |
+          mkdir -p dist-client
+          cp src/client/omp-rpc-host.mjs dist-client/
+          rm client/omp-rpc-host.mts
+          if npm run check:client; then exit 1; fi
+  hub:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/supervisor/src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/supervisor/src/go.mod
+          cache-dependency-path: plugins/supervisor/src/go.sum
+      - run: go test ./...
+      - run: GOOS=windows GOARCH=amd64 go build -o "$RUNNER_TEMP/supervisor.exe" .
+      - run: GOOS=darwin GOARCH=arm64 go build -o "$RUNNER_TEMP/supervisor" .
