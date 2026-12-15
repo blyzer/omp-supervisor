@@ -38,7 +38,7 @@ function confirmsRetry(text, operation) {
 // client/distribution.ts
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
-var version = "0.7.2";
+var version = "0.10.0";
 function binarySource(env, asset, binDir) {
   const configured = env.SUPERVISOR_BINARY?.trim();
   if (configured) {
@@ -502,9 +502,19 @@ async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 3e
     if (current.mcpUrl !== endpoint.mcpUrl) return { ok: false, error: "Supervisor endpoint changed during bootstrap" };
     endpoint = current;
   }
-  if ((name === "run" || name === "schedule") && args.idempotency_key !== void 0) {
+  if ((name === "run" || name === "schedule") && (args.idempotency_key !== void 0 || args.notify_on_completion === true)) {
     const probe = await callSupervisorTool(endpoint, "capabilities", {}, { signal, timeoutMs: 5e3 });
-    if (!probe.ok || !confirmsRetry(probe.text, name)) {
+    const info = probe.ok ? parseRecord(probe.text) : void 0;
+    if (args.notify_on_completion === true) {
+      const op = info?.operations?.[name];
+      if (info?.protocolVersion !== 1 || op?.allowed !== true || op.ready !== true || info.completion?.notify_on_completion !== true || name === "run" && info.completion?.completion_target !== true)
+        return { ok: false, error: "Launch withheld: this Supervisor did not confirm completion callbacks for " + name };
+      if (name === "schedule" && info.completion.completion_target !== true) {
+        const { completion_target, ...rest } = args;
+        args = { ...rest, parent_agent_id: completion_target };
+      }
+    }
+    if (args.idempotency_key !== void 0 && (!probe.ok || !confirmsRetry(probe.text, name))) {
       return { ok: false, error: "Launch withheld. This hub did not confirm idempotency for " + name + ". Check capabilities permission and run the fork hub with SUPERVISOR_BINARY." };
     }
   }
@@ -786,6 +796,9 @@ function createJobFeed(jobId) {
       for (const row of page.events) if (isRecord(row) && isRecord(row.event)) project(row.event);
       feed.cursor = page.next_cursor;
       if (typeof page.status === "string") feed.status = page.status;
+      feed.retry = page.retry_state;
+      feed.quotaRecoveries = page.quota_recoveries;
+      feed.deadline = page.deadline;
       feed.streamClosed = page.stream_closed === true;
       feed.hasMore = page.has_more === true;
       feed.captureError = typeof page.capture_error === "string" ? page.capture_error : "";
@@ -948,6 +961,33 @@ ${report}${payload?.truncated ? `
     if (!payload) return { error: "unreadable status" };
     return { payload };
   };
+  const reportWait = (job, feed) => {
+    const retry = feed.retry;
+    const until = retry?.startedAtMs + retry?.delayMs;
+    if (feed.status !== "running" || !(new Date(until).getTime() > Date.now())) {
+      job.retryUntil = void 0;
+      const count = feed.quotaRecoveries;
+      if (feed.status === "running" && (count === 1 || count === 2) && count > (job.quotaRecoveries ?? 0)) {
+        const label2 = oneLine(jobLabel(job)).replaceAll("<", "&lt;");
+        const content2 = `${label2}: resumed after quota pause (${count}/2).`;
+        pi.sendMessage({ customType: "worker-retry", content: content2, display: true }, { deliverAs: "followUp", triggerTurn: true });
+        job.quotaRecoveries = count;
+      }
+      return;
+    }
+    if (job.retryUntil === until && job.retryDeadline === feed.deadline) return;
+    const recovery = retry.recoveryAttempt === 1 || retry.recoveryAttempt === 2;
+    const limited = recovery || /\b429\b|rate[_ -]?limit|usage limit|quota/i.test(retry.errorMessage);
+    if (!limited && retry.delayMs < 6e4) return;
+    const label = oneLine([jobLabel(job), job.machine, feed.model || job.model].filter(Boolean).join(" · ")).replaceAll("<", "&lt;");
+    const reason = recovery ? `paused for quota recovery (${retry.recoveryAttempt}/2)` : limited ? "rate limited" : "retrying";
+    const deadline = Date.parse(feed.deadline);
+    const timing = until >= deadline ? `The deadline ${new Date(deadline).toISOString()} expires before retry at ${new Date(until).toISOString()}. Extend explicitly or let it expire.` : `Next attempt ${new Date(until).toISOString()}. Wait, extend or cancel the job.`;
+    const content = `${label}: ${reason}. ${timing}`;
+    pi.sendMessage({ customType: "worker-retry", content, display: true }, { deliverAs: "followUp", triggerTurn: true });
+    job.retryUntil = until;
+    job.retryDeadline = feed.deadline;
+  };
   const observe = async (job, signal) => {
     const feed = feedFor(job.jobId);
     try {
@@ -967,11 +1007,16 @@ The Supervisor lost the job's event stream: ${feed.captureError}` };
       if (state.missing) return { status: "lost", text: `Remote job ${jobLabel(job)} is no longer known to the Supervisor: ${state.error}` };
       if (state.payload) {
         feed.status = state.payload.status || feed.status;
+        feed.retry = state.payload.retry_state;
+        feed.quotaRecoveries = state.payload.quota_recoveries;
+        feed.deadline = state.payload.deadline;
+        reportWait(job, feed);
         if (typeof state.payload.last_tool === "string" && state.payload.last_tool) feed.progress = `tool ${state.payload.last_tool}`;
         if (isTerminalStatus(state.payload.status)) return finalReport(job, state.payload.status, signal);
       }
       return void 0;
     }
+    reportWait(job, feed);
     return feed.drained() ? finalReport(job, feed.status, signal) : void 0;
   };
   const release = async (job, status, signal) => {
@@ -1195,6 +1240,7 @@ The Supervisor lost the job's event stream: ${feed.captureError}` };
     mechanism: () => MECHANISMS[mode()],
     count: () => jobs.size,
     owns: (jobId) => jobs.has(jobId),
+    lookup: (jobId) => known.get(jobId),
     find,
     list() {
       if (known.size === 0) return "No remote jobs tracked in this session.";
@@ -1337,7 +1383,8 @@ var remoteDescription = (tracking) => [
   tracking ? "- Spawn a wave's jobs back to back with the same `wave` name; their results then arrive as one follow-up." : "Tracking disabled. Read status and result by job ID.",
   "- `status` / `result` / `events`: `to` is the exact `sub_` id; `events` takes `after` and `limit`. `cancel`: `to` kills a running job; `scheduleId` instead drops a queued follow-up.",
   "- `extend`: `to` + exactly one of `maxTime` (new total limit from job start, e.g. 6h) or `add` (added to the current deadline, e.g. 2h); raises or lowers a running job's time limit.",
-  "- `steer` / `message`: `to` + `message` into a RUNNING job; `mode` steer (default) interrupts, aside lands without aborting, follow_up waits for the turn. `schedule`: `to` + `message` queue a prompt that starts once `to` is terminal.",
+  "- `steer` / `message`: `to` + `message` into a RUNNING job; `mode` steer (default) interrupts, aside lands without aborting, follow_up waits for the turn. `schedule`: queue a prompt after a job finishes; canceling the job drops queued follow-ups.",
+  "- spawn/schedule `idempotencyKey`: unique per launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another, and different arguments under the same key are refused. `notifyOnCompletion` + `parentAgentId`: one durable completion callback to a configured webhook id or the exact id of a live registered agent. Both are withheld unless the Supervisor confirms support.",
   "- `jobs`: every retained job, newest first; `limit`, `offset` (continue from `next_offset`). Listing never adopts a job.",
   "- `list`: registered agent sessions (`machineFilter`, `query`, `limit`, `includeGrok`). `agent`: `to` agent id, `includeQueue`, `includeHistory`. `prompt`: `to` agent id + `message`, `mode` (default aside), `waitFor` none|delivered|ack, `waitSeconds`.",
   "- `sessions`: search saved conversations (`query`, `cwd`, `limit`); `session`: `sessionId` reads one (`machine`, `limit`).",
@@ -1345,7 +1392,7 @@ var remoteDescription = (tracking) => [
   "- Use the exact returned host alias and `sub_`/`agt_` ids; never assume `local` or that an agent id is a `spawn.machine`.",
   "- `steer`/`message` reach a RUNNING `sub_` job; `prompt` reaches an `agt_` agent. Mixing them fails.",
   tracking ? "- A spawn receipt is not completion; results auto-deliver. NEVER poll `status`/`result`: the spawn receipt says whether to end your turn or call `wait`." : "",
-  "- Steering a finished job fails: `status` first, or `schedule` a follow-up. Destination `cwd`/`model` resolve on the destination."
+  "- Steering a finished OMP job continues its saved session as a new job. Quota recovery can resume a paused job twice within its deadline and cost limit."
 ].join("\n");
 function createRemoteTool(pi, tracker, identity, tracking) {
   const { Type } = pi.typebox;
@@ -1381,13 +1428,27 @@ function createRemoteTool(pi, tracker, identity, tracking) {
     options: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "spawn on an agent backend machine (machines shows its kind): devin options such as repos, playbook_id, knowledge_ids, secret_ids, secret_env, max_acu_limit, platform; factory options environment, computer, session, keep, approval_policy (read-only, escalate, deny, approve), autonomy, reasoning_effort; acp, grok-agent and codex-app-server (self-hosted agent servers, configured in machines.json) take only cwd here, and model plus thinking (effort) through the usual params; cloud kinds such as cursor, grok-cloud, jules, copilot, openhands, ona, warp, amp, codegen and kimi-agents take repo or repos, branch or ref and the vendor keys that machines lists for them. Unknown keys are refused; the Supervisor's access policy may narrow the allowed keys" })),
     tools: Type.Optional(Type.Array(Type.String(), { description: "spawn: omp tool names the job may use (omp --tools); the access policy may cap it further" })),
     maxCost: str("spawn: USD budget for the job (omp --max-cost); omp hosts only"),
-    idempotencyKey: str("spawn/schedule: key unique to this launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another"),
     inventory: str("machines with machine set to an agent backend: list one inventory (devin: sessions, playbooks, knowledge, secrets, snapshots, platform; factory: sessions, computers, environments; acp, grok-agent, codex-app-server: sessions, models, live); without it, the backend's modes and inventory kinds"),
     ...tracking ? { wave: str("spawn: jobs in a wave deliver their results together") } : {},
     parents: Type.Optional(Type.Array(Type.String(), { description: "spawn/link: root session ids to link into this job so they also receive its result and may steer/cancel; link adds them to an existing job (owner ack identity proves the caller)" })),
-    secondaryParents: Type.Optional(Type.Array(Type.String(), { description: "spawn: alias of parents; secondary_parents arg on the Supervisor run" }))
+    secondaryParents: Type.Optional(Type.Array(Type.String(), { description: "spawn: alias of parents; secondary_parents arg on the Supervisor run" })),
+    idempotencyKey: str("spawn/schedule: key unique to this launch or follow-up; repeating the call with the same key and arguments returns the first job or schedule instead of creating another"),
+    notifyOnCompletion: bool("spawn/schedule: opt in to one durable completion callback to parentAgentId (default false; not inherited by follow-ups)"),
+    parentAgentId: str("spawn/schedule with notifyOnCompletion: completion target, a configured webhook id or the exact id of a live registered agent")
   });
   const fail = (text, details) => ({ content: [{ type: "text", text }], details, isError: true });
+  const durableLaunchArgs = async (name, params, signal) => {
+    const key = params.idempotencyKey;
+    if (key !== void 0 && (typeof key !== "string" || !key.trim())) return { error: "A supplied idempotency key cannot be empty." };
+    const notify = params.notifyOnCompletion === true;
+    const target = typeof params.parentAgentId === "string" ? params.parentAgentId.trim() : "";
+    if (notify && !target) return { error: "notifyOnCompletion requires parentAgentId: a configured webhook id or the exact id of a live registered agent." };
+    if (!notify && target) return { error: "parentAgentId names a completion target; set notifyOnCompletion to request the callback." };
+    if (key === void 0 && !notify) return { pairs: [] };
+    const pairs = [["idempotency_key", key]];
+    if (notify) pairs.push(["notify_on_completion", true], ["completion_target", target]);
+    return { pairs };
+  };
   const call = async (name, args, params, signal, jobId) => {
     const details = { op: params.op, ...jobId ? { jobId } : {} };
     const waitMs = typeof args.wait_seconds === "number" ? args.wait_seconds * 1e3 : 0;
@@ -1444,6 +1505,8 @@ ${report}` }], details: { ...details, status: payload.status, payload: rest } };
         } catch {
         }
         const name = supervisorAgentName(params.name, task);
+        const durable = await durableLaunchArgs("run", params, signal);
+        if (durable.error) return fail(durable.error, { op });
         const args = pick([
           ["prompt", task],
           ["steerable", true],
@@ -1461,13 +1524,13 @@ ${report}` }], details: { ...details, status: payload.status, payload: rest } };
           ["parent_tool_call_id", toolCallId],
           ["tools", params.tools],
           ["max_cost", params.maxCost],
-          ["idempotency_key", params.idempotencyKey],
           ["caller_model_policy", ompCallerModelPolicy(ctx)],
           ["secondary_parents", params.parents ?? params.secondaryParents],
-          ["options", params.options]
+          ["options", params.options],
+          ...durable.pairs
         ]);
         const res = await callSupervisorTool(resolveEndpoint(), "run", args, { signal, timeoutMs: 6e4 });
-        if (!res.ok) return fail(`Supervisor run failed: ${res.error}. Inspect the roster (op jobs) before retrying a spawn.`, { op });
+        if (!res.ok) return fail(`Supervisor run failed: ${res.error}. ${params.idempotencyKey !== void 0 ? "A retry with the same idempotencyKey and arguments returns the job if this call launched one." : "Inspect the roster (op jobs) before retrying a spawn."}`, { op });
         const receipt = parseRecord(res.text) ?? {};
         const jobId2 = typeof receipt.job_id === "string" ? receipt.job_id : "";
         if (!jobId2.startsWith("sub_")) return fail(`Supervisor returned no job id: ${res.text}. Inspect the roster before retrying.`, { op });
@@ -1475,12 +1538,20 @@ ${report}` }], details: { ...details, status: payload.status, payload: rest } };
         const model = receipt.model_resolved || receipt.model || params.model;
         const thinking = receipt.thinking || params.thinking;
         const wave = typeof params.wave === "string" ? params.wave.trim() : "";
-        const job = tracking ? await tracker.adopt({ jobId: jobId2, name, machine, model, thinking, startedAt: Date.now(), ...wave ? { wave } : {} }, ctx) : { tracking: "manual", agentId: void 0 };
-        const next = !tracking ? "Tracking disabled. Read status and result using the job ID." : job.tracking === "external" || job.tracking === "agent" ? `It runs as subagent ${job.agentId}: its result arrives on its own, so end your turn or call \`wait\` once nothing else is left.` : job.tracking === "hook" || job.tracking === "job" ? ctx.hasUI ? "Its result arrives as a message on its own: end your turn once nothing else is left." : "Its result arrives as a message; once nothing else is left, call `wait` instead of polling." : "Its result arrives as a follow-up message when the job ends: end your turn once nothing else is left; do not poll status/result.";
-        const verb = receipt.idempotent_replay === true ? `Reused the earlier spawn for idempotency key ${params.idempotencyKey}:` : "Spawned";
-        const summary = `${verb} ${name} as ${jobId2}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${model ? `, model ${model}` : ""}).`;
+        const replay = receipt.idempotent_replay === true;
+        const followed = replay ? tracker.lookup(jobId2) : void 0;
+        if (replay && !followed && (receipt.parent_session_id !== parentSessionId || receipt.root_session_id !== parentSessionId || receipt.parent_agent_id !== args.parent_agent_id)) {
+          return {
+            content: [{ type: "text", text: `Replayed ${jobId2} without taking ownership. Read it with status or result.` }],
+            details: { op, jobId: jobId2, status: receipt.status, idempotentReplay: true, payload: receipt }
+          };
+        }
+        const job = !tracking ? { tracking: "manual", agentId: void 0, name } : followed ?? await tracker.adopt({ jobId: jobId2, name, machine, model, thinking, startedAt: Date.now(), ...wave ? { wave } : {} }, ctx);
+        const next = !tracking ? "Tracking disabled. Read status and result using the job ID." : followed && !tracker.owns(jobId2) ? "This session already received its result; read it with op result instead of waiting." : job.tracking === "external" || job.tracking === "agent" ? `It runs as subagent ${job.agentId}: its result arrives on its own, so end your turn or call \`wait\` once nothing else is left.` : job.tracking === "hook" || job.tracking === "job" ? ctx.hasUI ? "Its result arrives as a message on its own: end your turn once nothing else is left." : "Its result arrives as a message; once nothing else is left, call `wait` instead of polling." : "Its result arrives as a follow-up message when the job ends: end your turn once nothing else is left; do not poll status/result.";
+        const verb = replay ? `Reused the earlier spawn for idempotency key ${params.idempotencyKey}:` : "Spawned";
+        const summary = `${verb} ${job.name || name} as ${jobId2}${machine ? ` on ${machine}` : ""} (status ${receipt.status || "running"}${model ? `, model ${model}` : ""}).`;
         return { content: [{ type: "text", text: `${summary}
-${next}` }], details: { op, jobId: jobId2, name, machine, status: receipt.status, model, agentId: job.agentId, payload: receipt } };
+${next}` }], details: { op, jobId: jobId2, name: job.name || name, machine, status: receipt.status, model, agentId: job.agentId, ...replay ? { idempotentReplay: true } : {}, payload: receipt } };
       }
       if (op === "list") {
         return call("agents", pick([["machine", params.machineFilter], ["limit", params.limit], ["query", params.query], ["include_grok", params.includeGrok === true ? true : void 0]]), params, signal);
@@ -1536,7 +1607,9 @@ ${next}` }], details: { op, jobId: jobId2, name, machine, status: receipt.status
       if (op === "schedule") {
         const queued = params.message?.trim();
         if (!queued) return fail("schedule requires the queued prompt in message.", { op, jobId });
-        return call("schedule", pick([["job_id", jobId], ["prompt", queued], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["cwd", params.cwd], ["caller_model_policy", ompCallerModelPolicy(ctx)], ...callerProof, ["idempotency_key", params.idempotencyKey]]), params, signal, jobId);
+        const durable = await durableLaunchArgs("schedule", params, signal);
+        if (durable.error) return fail(durable.error, { op, jobId });
+        return call("schedule", pick([["job_id", jobId], ["prompt", queued], ["steerable", true], ["max_time", params.maxTime ?? REMOTE_JOB_DEFAULT_MAX_TIME], ["model", params.model], ["thinking", params.thinking], ["fallback", params.fallback], ["cwd", params.cwd], ["caller_model_policy", ompCallerModelPolicy(ctx)], ...callerProof, ...durable.pairs]), params, signal, jobId);
       }
       if (op === "events") return call("events", pick([["job_id", jobId], ["after", params.after], ["limit", params.limit], ...callerProof]), params, signal, jobId);
       return call(op, pick([["job_id", jobId], ...callerProof]), params, signal, jobId);
@@ -2427,8 +2500,9 @@ function supervisorAgent(pi) {
       } else
         waiter.finish({ status: "ok", reply: waiter.lastText || "(no assistant text)", error: "" });
     };
-    const remember = (id, outcome) => {
-      outcomes.set(id, outcome);
+    const deliveryKey = (delivery) => typeof delivery.event_id === "string" && delivery.event_id ? `event:${delivery.event_id}` : delivery.id;
+    const remember = (delivery, outcome) => {
+      outcomes.set(deliveryKey(delivery), outcome);
       if (outcomes.size > MAX_DELIVERY_CACHE)
         outcomes.delete(outcomes.keys().next().value);
     };
@@ -2478,7 +2552,7 @@ function supervisorAgent(pi) {
           if (!acceptAsks || !source || questions.size >= 64) throw new Error("Cannot accept question");
           questions.set(delivery.id, async (text) => {
             const outcome = { status: "ok", reply: text, error: "" };
-            remember(delivery.id, outcome);
+            remember(delivery, outcome);
             if (!await ack(delivery, outcome)) throw new Error("Supervisor did not confirm the answer");
           });
         }
@@ -2507,7 +2581,7 @@ ${delivery.text}
           }, options ? { ...options, triggerTurn: true } : { triggerTurn: true });
           if (asking) return { injected: true };
           const outcome = { status: "ok", reply: "", error: "" };
-          remember(delivery.id, outcome);
+          remember(delivery, outcome);
           return { outcome, injected: true };
         }
         pending = waitForReply(delivery.id);
@@ -2520,7 +2594,7 @@ ${delivery.text}
         if (asking) questions.delete(delivery.id);
         pending?.cancel();
         const outcome = { status: "error", reply: "", error: error?.message === "Invalid agent message source" ? error.message : "Unable to inject Supervisor delivery." };
-        remember(delivery.id, outcome);
+        remember(delivery, outcome);
         return { outcome };
       }
     };
@@ -2536,7 +2610,7 @@ ${delivery.text}
         void result.reply.then((outcome) => {
           if (outcome == null || stopped)
             return void 0;
-          remember(delivery.id, outcome);
+          remember(delivery, outcome);
           void serially(pumpHumanQueue);
           return ack(delivery, outcome);
         });
@@ -2562,7 +2636,7 @@ ${delivery.text}
           if (stopped)
             break;
           if (questions.has(delivery.id)) continue;
-          const cached = outcomes.get(delivery.id);
+          const cached = outcomes.get(deliveryKey(delivery));
           if (cached) {
             pending.push(ack(delivery, cached));
             continue;

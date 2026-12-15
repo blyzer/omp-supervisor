@@ -4,20 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/mark3labs/mcp-go/mcp"
 )
 
 const maxAskRunes = 100000
+
+const completionAgentReportRunes = 6000
 
 type GrokTarget struct {
 	ID   string `json:"id"`
@@ -26,9 +28,7 @@ type GrokTarget struct {
 	Key  string `json:"key"`
 }
 
-// isCompletionPeerID reports whether id is a canonical webhook id: lowercase
-// letters and digits in segments joined by single hyphens.
-func isCompletionPeerID(id string) bool {
+func isCanonicalWebhookID(id string) bool {
 	if id == "" {
 		return false
 	}
@@ -48,25 +48,20 @@ func isCompletionPeerID(id string) bool {
 	return !separator
 }
 
-// isGrokPeerID reports whether id names a Grok chat peer: a grok-* id. Only
-// Grok peers take prompts and appear in agents.
 func isGrokPeerID(id string) bool {
-	return strings.HasPrefix(id, "grok-") && len(id) > len("grok-") && isCompletionPeerID(id)
+	return strings.HasPrefix(id, "grok-") && len(id) > len("grok-") && isCanonicalWebhookID(id)
+}
+
+func isCallbackWebhookID(id string) bool {
+	return isCanonicalWebhookID(id) && !strings.HasPrefix(id, "grok-")
 }
 
 func loadCompletionWebhookTargets() ([]GrokTarget, error) {
 	return parseWebhookTargets("SUPERVISOR_COMPLETION_WEBHOOKS", isGrokPeerID, "an exact canonical grok-* id")
 }
 
-// loadCallbackWebhookTargets reads the completion callbacks that are not Grok
-// chat peers. They live in their own variable so a bare id in
-// SUPERVISOR_COMPLETION_WEBHOOKS stays a configuration error.
 func loadCallbackWebhookTargets() ([]GrokTarget, error) {
 	return parseWebhookTargets("SUPERVISOR_CALLBACK_WEBHOOKS", isCallbackWebhookID, "an exact canonical id that does not start with grok-")
-}
-
-func isCallbackWebhookID(id string) bool {
-	return isCompletionPeerID(id) && !strings.HasPrefix(id, "grok-")
 }
 
 func parseWebhookTargets(envName string, validID func(string) bool, idRule string) ([]GrokTarget, error) {
@@ -120,7 +115,7 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-func completionSummary(id, status, title, report string) string {
+func completionSummary(id, status, reason, title, report string, maxReport int) string {
 	body := strings.TrimSpace(report)
 	if body == "" {
 		body = strings.TrimSpace(title)
@@ -128,12 +123,17 @@ func completionSummary(id, status, title, report string) string {
 	if body == "" {
 		body = "(no report)"
 	}
-	body = truncateRunes(body, maxAskRunes)
+	body = truncateRunes(sanitizeSecretString(body), maxReport)
 	var b strings.Builder
 	b.WriteString("Supervisor job ")
 	b.WriteString(id)
 	b.WriteString(" finished with status ")
 	b.WriteString(status)
+	if reason != "" {
+		b.WriteString(" (termination_reason ")
+		b.WriteString(reason)
+		b.WriteString(")")
+	}
 	b.WriteString(".\n\n")
 	if t := strings.TrimSpace(title); t != "" {
 		b.WriteString("Title: ")
@@ -145,14 +145,22 @@ func completionSummary(id, status, title, report string) string {
 	return b.String()
 }
 
-func completionAsk(id, status, title, report string) string {
-	return completionSummary(id, status, title, report) + "\n\nSummarize for the user in chat. Do not re-run the job unless the report explicitly asks for follow-up work."
+func completionGuidance(reason string) string {
+	if reason == providerPolicyReason {
+		return "The provider refused this job on policy grounds; do not re-run it or resend its prompt."
+	}
+	return "Do not re-run the job unless the report explicitly asks for follow-up work."
+}
+
+func completionAsk(id, status, reason, title, report string) string {
+	return completionSummary(id, status, reason, title, report, maxAskRunes) + "\n\nSummarize for the user in chat. " + completionGuidance(reason)
 }
 
 func buildCompletionPayload(job *Job) map[string]any {
 	job.mu.RLock()
 	id := job.ID
 	status := job.Status
+	reason := job.terminationReasonLocked()
 	exitCode := job.ExitCode
 	title := job.Title
 	sessionTitle := job.SessionTitle
@@ -165,7 +173,7 @@ func buildCompletionPayload(job *Job) map[string]any {
 	end := job.EndTime
 	job.mu.RUnlock()
 
-	ask := completionAsk(id, status, title, report)
+	ask := completionAsk(id, status, reason, title, report)
 	payload := map[string]any{
 		"source":     "supervisor",
 		"event":      "job.terminal",
@@ -174,14 +182,17 @@ func buildCompletionPayload(job *Job) map[string]any {
 		"exit_code":  exitCode,
 		"title":      title,
 		"model":      model,
-		"job_prompt": truncateRunes(jobPrompt, maxAskRunes),
-		"report":     truncateRunes(report, maxAskRunes),
+		"job_prompt": truncateRunes(sanitizeSecretString(jobPrompt), maxAskRunes),
+		"report":     truncateRunes(sanitizeSecretString(report), maxAskRunes),
 		"session_id": sessionID,
 		"cwd":        cwd,
 
 		"prompt":  ask,
 		"message": ask,
 		"text":    ask,
+	}
+	if reason != "" {
+		payload["termination_reason"] = reason
 	}
 	if sessionTitle != "" {
 		payload["session_title"] = sessionTitle
@@ -195,15 +206,12 @@ func buildCompletionPayload(job *Job) map[string]any {
 	return payload
 }
 
-// Completion notification states. The state lives in the job record, so the
-// job file is the outbox: a callback that was due when the Supervisor stopped
-// is retried after restart.
 const (
-	completionWaiting   = "waiting"   // the job is still running
-	completionPending   = "pending"   // the job is terminal; delivery is due or retrying
-	completionDelivered = "delivered" // a delivery attempt succeeded
-	completionFailed    = "failed"    // every attempt failed
-	completionSkipped   = "skipped"   // the job ended before durable notifications existed
+	completionWaiting   = "waiting"
+	completionPending   = "pending"
+	completionDelivered = "delivered"
+	completionFailed    = "failed"
+	completionSkipped   = "skipped"
 )
 
 const (
@@ -216,16 +224,13 @@ var (
 	completionSendTimeout    = 30 * time.Second
 	completionMaxAttempts    = cronMaxDeliveryTries
 	completionBackoff        = cronDeliveryBackoff
+	completionHTTPClient     = &http.Client{Timeout: 15 * time.Second}
 )
 
-// completionNotification is one job's opt-in completion callback.
-//
-// Delivery is at least once: a Supervisor crash between a successful send and
-// saving the job repeats the send after restart. Receivers deduplicate on the
-// payload's event_id (webhooks) or the job id in the message (agents).
 type completionNotification struct {
 	Target        string    `json:"target"`
 	Status        string    `json:"status"`
+	Generation    int       `json:"generation,omitempty"`
 	Route         string    `json:"route,omitempty"`
 	Attempts      int       `json:"attempts,omitempty"`
 	NextAttemptAt time.Time `json:"next_attempt_at,omitempty"`
@@ -238,7 +243,7 @@ func newCompletionNotification(enabled bool, target string) *completionNotificat
 	if !enabled {
 		return nil
 	}
-	return &completionNotification{Target: target, Status: completionWaiting}
+	return &completionNotification{Target: target, Status: completionWaiting, Generation: 1}
 }
 
 func isTerminalJobStatus(status string) bool {
@@ -249,9 +254,29 @@ func isTerminalJobStatus(status string) bool {
 	return false
 }
 
-// resolveCompletionWebhook returns the configured webhook with exactly this
-// id: a Grok peer from SUPERVISOR_COMPLETION_WEBHOOKS or a callback from
-// SUPERVISOR_CALLBACK_WEBHOOKS.
+func completionEventID(jobID string, generation int) string {
+	return fmt.Sprintf("%s:completion:%d", jobID, max(generation, 1))
+}
+
+func completionArgs(args map[string]any) (notify bool, target string, err error) {
+	notify = getBoolArg(args, "notify_on_completion", false)
+	target = strings.TrimSpace(getStringArg(args, "completion_target", ""))
+	if target != "" && !notify {
+		return false, "", errors.New("completion_target requires notify_on_completion: true")
+	}
+	return notify, target, nil
+}
+
+func effectiveCompletionTarget(notify bool, target, parentAgentID string) string {
+	if !notify {
+		return ""
+	}
+	if target != "" {
+		return target
+	}
+	return strings.TrimSpace(parentAgentID)
+}
+
 func resolveCompletionWebhook(ref string) (*GrokTarget, error) {
 	if isGrokPeerID(ref) {
 		return resolveGrokPeer(ref)
@@ -271,101 +296,134 @@ func resolveCompletionWebhook(ref string) (*GrokTarget, error) {
 	return nil, nil
 }
 
-// resolveCompletionRoute maps a parent_agent_id to its completion route: a
-// configured completion webhook id, else the exact id or session id of a live
-// registered agent. Names and id prefixes never match, so a callback cannot
-// drift to whichever session later takes a name.
-func resolveCompletionRoute(ref string) (string, *GrokTarget, error) {
-	if ref == "" {
-		return "", nil, nil
+func completionAgent(ref string) *Agent {
+	if globalAgents == nil || ref == "" || isGrokPeerID(ref) {
+		return nil
 	}
-	target, err := resolveCompletionWebhook(ref)
-	if err != nil {
-		return "", nil, err
-	}
-	if target != nil {
-		return completionRouteWebhook, target, nil
-	}
-	if globalAgents != nil && globalAgents.resolve(ref, false) != nil {
-		return completionRouteAgent, nil, nil
-	}
-	return "", nil, nil
+	return globalAgents.resolve(ref, false)
 }
 
-// validateCompletionNotification checks a launch's opt-in. An agent route
-// delivers a prompt into another session, so it needs the caller's prompt op.
-func validateCompletionNotification(enabled bool, parentAgentID string, caller callerIdentity) error {
+type completionRefusedError struct{ error }
+
+func checkCompletionAgentPermission(target string, caller callerIdentity) error {
+	policy, err := loadAccessPolicy()
+	if err != nil {
+		return err
+	}
+	if policy == nil {
+		return nil
+	}
+	resolved := policy.resolve(caller)
+	if resolved.Removed || !policy.ruleFor(resolved).allowsOp("prompt", nil) {
+		return fmt.Errorf("caller %s may not notify agent %s on completion: that needs the prompt op (policy.json ops)", resolved.label(), target)
+	}
+	return nil
+}
+
+func checkCompletionPermission(target string, caller callerIdentity) error {
+	webhook, err := resolveCompletionWebhook(target)
+	if err != nil {
+		return err
+	}
+	if webhook != nil {
+		return nil
+	}
+	return checkCompletionAgentPermission(target, caller)
+}
+
+func validateCompletionNotification(enabled bool, target string, caller callerIdentity) error {
 	if !enabled {
 		return nil
 	}
 	if disabledServices["callbacks"] {
 		return fmt.Errorf("completion callbacks disabled")
 	}
-	route, _, err := resolveCompletionRoute(parentAgentID)
+	if target == "" {
+		return errors.New("notify_on_completion requires completion_target or parent_agent_id")
+	}
+	webhook, err := resolveCompletionWebhook(target)
 	if err != nil {
 		return err
 	}
-	switch route {
-	case completionRouteWebhook:
-		return nil
-	case completionRouteAgent:
-		policy, err := loadAccessPolicy()
-		if err != nil {
-			return err
-		}
-		if policy != nil {
-			resolved := policy.resolve(caller)
-			if !policy.ruleFor(resolved).allowsOp("prompt", nil) {
-				return fmt.Errorf("caller %s may not notify agent %s on completion: that needs the prompt op (policy.json ops)", resolved.label(), parentAgentID)
-			}
-		}
+	if webhook != nil {
 		return nil
 	}
-	return fmt.Errorf("notify_on_completion requires parent_agent_id to be a configured webhook id (grok-* from SUPERVISOR_COMPLETION_WEBHOOKS, others from SUPERVISOR_CALLBACK_WEBHOOKS) or the exact id of a live registered agent")
+	ag := completionAgent(target)
+	if ag == nil {
+		return fmt.Errorf("notify_on_completion target %q is neither a configured webhook id (grok-* from SUPERVISOR_COMPLETION_WEBHOOKS, others from SUPERVISOR_CALLBACK_WEBHOOKS) nor the exact id or session id of a registered agent", target)
+	}
+	if status := ag.status(time.Now()); status != "live" {
+		return fmt.Errorf("notify_on_completion target agent %s is %s; it must be live when the job is launched", ag.ID, status)
+	}
+	return checkCompletionAgentPermission(target, caller)
 }
 
-// migrateCompletionNotification gives a job loaded from a pre-outbox record a
-// notification state. A job that already finished may or may not have been
-// notified, so it is skipped rather than notified twice.
+func (spec jobSpec) checkCompletion() error {
+	if !spec.NotifyOnCompletion || spec.resume != nil {
+		return nil
+	}
+	target := spec.completionTarget()
+	if target == "" {
+		return errors.New("notify_on_completion requires completion_target or parent_agent_id")
+	}
+	return checkCompletionPermission(target, spec.Caller)
+}
+
+func (spec jobSpec) completionTarget() string {
+	return effectiveCompletionTarget(spec.NotifyOnCompletion, spec.CompletionTarget, spec.ParentAgentID)
+}
+
+func (j *Job) completionTargetLocked() string {
+	if j.CompletionNotify != nil {
+		return j.CompletionNotify.Target
+	}
+	return ""
+}
+
 func (j *Job) migrateCompletionNotification() {
 	if !j.NotifyOnCompletion || j.CompletionNotify != nil {
 		return
 	}
 	if isTerminalJobStatus(j.Status) {
-		j.CompletionNotify = &completionNotification{Target: j.ParentAgentID, Status: completionSkipped, Error: "the job ended before durable completion notifications; delivery state unknown"}
+		j.CompletionNotify = &completionNotification{Target: j.ParentAgentID, Status: completionSkipped, Generation: 1, Error: "the job ended before durable completion notifications; delivery state unknown"}
 		return
 	}
 	j.CompletionNotify = newCompletionNotification(true, j.ParentAgentID)
 }
 
-// resetCompletionNotificationLocked rearms the callback when a terminal job
-// runs again (an agent backend session that reopens). Caller holds j.mu.
+func (j *Job) armCompletionLocked() bool {
+	n := j.CompletionNotify
+	if n == nil || n.Status != completionWaiting || !isTerminalJobStatus(j.Status) {
+		return false
+	}
+	n.Status, n.NextAttemptAt = completionPending, time.Time{}
+	return true
+}
+
 func (j *Job) resetCompletionNotificationLocked() {
-	if j.CompletionNotify != nil {
-		j.CompletionNotify = newCompletionNotification(true, j.CompletionNotify.Target)
+	if n := j.CompletionNotify; n != nil {
+		j.CompletionNotify = &completionNotification{Target: n.Target, Status: completionWaiting, Generation: max(n.Generation, 1) + 1}
 	}
 }
 
-// claimCompletionLocked moves a due notification to pending and returns its
-// target. Caller holds j.mu.
-func (j *Job) claimCompletionLocked(now time.Time) (string, bool) {
-	n := j.CompletionNotify
-	if n == nil || !isTerminalJobStatus(j.Status) || now.Before(n.NextAttemptAt) {
-		return "", false
-	}
-	if n.Status != completionWaiting && n.Status != completionPending {
-		return "", false
-	}
-	n.Status = completionPending
-	return n.Target, true
+type completionAttempt struct {
+	Target     string
+	Caller     string
+	Generation int
+	Attempt    int
 }
 
-// recordCompletionAttemptLocked stores one attempt's outcome. It ignores an
-// outcome whose notification was rearmed while the attempt ran. Caller holds
-// j.mu.
-func (j *Job) recordCompletionAttemptLocked(route, detail string, sendErr error, now time.Time) bool {
+func (j *Job) claimCompletionLocked(now time.Time) (completionAttempt, bool) {
 	n := j.CompletionNotify
-	if n == nil || n.Status != completionPending {
+	if n == nil || n.Status != completionPending || !isTerminalJobStatus(j.Status) || now.Before(n.NextAttemptAt) {
+		return completionAttempt{}, false
+	}
+	return completionAttempt{Target: n.Target, Caller: j.Caller, Generation: max(n.Generation, 1), Attempt: n.Attempts + 1}, true
+}
+
+func (j *Job) recordCompletionAttemptLocked(generation int, route, detail string, sendErr error, now time.Time) bool {
+	n := j.CompletionNotify
+	if n == nil || n.Status != completionPending || max(n.Generation, 1) != generation {
 		return false
 	}
 	n.Attempts++
@@ -375,19 +433,19 @@ func (j *Job) recordCompletionAttemptLocked(route, detail string, sendErr error,
 		n.NextAttemptAt = time.Time{}
 		return true
 	}
-	n.Error = sendErr.Error()
-	if n.Target == "" || n.Attempts >= completionMaxAttempts {
-		n.Status = completionFailed
-		n.NextAttemptAt = time.Time{}
+	n.Error = truncateRunes(sendErr.Error(), 500)
+	var refused completionRefusedError
+	if n.Target == "" || errors.As(sendErr, &refused) || n.Attempts >= completionMaxAttempts {
+		n.Status, n.NextAttemptAt = completionFailed, time.Time{}
 		return true
 	}
 	n.NextAttemptAt = now.Add(completionBackoff[min(n.Attempts-1, len(completionBackoff)-1)])
 	return true
 }
 
-func buildCompletionWebhookPayload(job *Job, attempt int) map[string]any {
+func buildCompletionWebhookPayload(job *Job, eventID string, attempt int) map[string]any {
 	payload := buildCompletionPayload(job)
-	payload["event_id"] = fmt.Sprint(payload["id"]) + ":completion"
+	payload["event_id"] = eventID
 	payload["delivery_attempt"] = attempt
 	return payload
 }
@@ -399,13 +457,17 @@ func postCompletionWebhook(ctx context.Context, target GrokTarget, payload map[s
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("request: %w", err)
+		return "", fmt.Errorf("webhook %s has an invalid url", target.ID)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+target.Key)
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := completionHTTPClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("post: %w", err)
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return "", fmt.Errorf("webhook %s: %v", target.ID, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -414,62 +476,53 @@ func postCompletionWebhook(ctx context.Context, target GrokTarget, payload map[s
 	return fmt.Sprintf("HTTP %d", resp.StatusCode), nil
 }
 
-func completionAgentText(job *Job) string {
+func completionAgentText(job *Job, eventID string) string {
 	job.mu.RLock()
-	id, status, title, report := job.ID, job.Status, job.Title, job.Report
+	id, status, reason, title, report := job.ID, job.Status, job.terminationReasonLocked(), job.Title, job.Report
 	job.mu.RUnlock()
-	return completionSummary(id, status, title, report) + "\n\nThis is the completion notice for a job you launched. Do not re-run it unless the report explicitly asks for follow-up work."
+	return completionSummary(id, status, reason, title, report, completionAgentReportRunes) +
+		"\n\nThis is completion notice " + eventID + " for a job you launched; result{job_id: \"" + id + "\"} has the full report. " + completionGuidance(reason)
 }
 
-// deliverCompletionToAgent sends the notice into a live registered session
-// without aborting its turn: an aside when its bridge supports one, else a
-// follow-up after the current turn.
-func deliverCompletionToAgent(ctx context.Context, ref string, job *Job) (string, error) {
+func deliverCompletionToAgent(target string, job *Job, eventID string) (string, error) {
+	ag := completionAgent(target)
+	if ag == nil {
+		return "", fmt.Errorf("no registered agent has id or session id %q", target)
+	}
+	if status := ag.status(time.Now()); status != "live" {
+		return "", fmt.Errorf("agent %s is %s", ag.ID, status)
+	}
 	mode := "follow_up"
-	if globalAgents != nil {
-		if ag := globalAgents.resolve(ref, false); ag != nil && slices.Contains(ag.Capabilities, "aside") {
-			mode = "aside"
-		}
+	if slices.Contains(ag.Capabilities, "aside") {
+		mode = "aside"
 	}
 	from := "supervisor/" + job.ID
-	req := mcp.CallToolRequest{}
-	req.Params.Arguments = map[string]any{
-		"agent_id": ref, "text": completionAgentText(job), "mode": mode, "from": from,
-		"wait_for": "none", "wait_seconds": 0,
-		"source": map[string]any{"kind": "agent", "from": from, "route": "supervisor"},
-	}
-	res, err := handleAgentPrompt(ctx, req, false)
+	source := &PromptSource{Kind: "agent", From: from, Route: "supervisor"}
+	d, duplicate, err := globalAgents.enqueueEvent(ag.ID, completionAgentText(job, eventID), mode, from, source, eventID)
 	if err != nil {
 		return "", err
 	}
-	text := ""
-	if len(res.Content) > 0 {
-		if content, ok := res.Content[0].(mcp.TextContent); ok {
-			text = content.Text
-		}
+	if duplicate {
+		return fmt.Sprintf("agent %s already holds delivery %s", ag.ID, d.ID), nil
 	}
-	if res.IsError {
-		return "", fmt.Errorf("%s", text)
-	}
-	return truncateRunes(text, 200), nil
+	return fmt.Sprintf("queued %s for agent %s (%s)", d.ID, ag.ID, mode), nil
 }
 
-// sendCompletion resolves the route again at send time: configuration and the
-// agent roster can change while a job runs.
-var sendCompletion = func(ctx context.Context, job *Job, target string, attempt int) (string, string, error) {
-	route, webhook, err := resolveCompletionRoute(target)
+var sendCompletion = func(ctx context.Context, job *Job, a completionAttempt) (string, string, error) {
+	eventID := completionEventID(job.ID, a.Generation)
+	webhook, err := resolveCompletionWebhook(a.Target)
 	if err != nil {
 		return "", "", err
 	}
-	switch route {
-	case completionRouteWebhook:
-		detail, err := postCompletionWebhook(ctx, *webhook, buildCompletionWebhookPayload(job, attempt))
-		return route, detail, err
-	case completionRouteAgent:
-		detail, err := deliverCompletionToAgent(ctx, target, job)
-		return route, detail, err
+	if webhook != nil {
+		detail, err := postCompletionWebhook(ctx, *webhook, buildCompletionWebhookPayload(job, eventID, a.Attempt))
+		return completionRouteWebhook, detail, err
 	}
-	return "", "", fmt.Errorf("completion target %q is neither a configured completion webhook nor a live registered agent", target)
+	if err := checkCompletionAgentPermission(a.Target, callerIdentity{Name: a.Caller}); err != nil {
+		return completionRouteAgent, "", completionRefusedError{err}
+	}
+	detail, err := deliverCompletionToAgent(a.Target, job, eventID)
+	return completionRouteAgent, detail, err
 }
 
 type completionOutbox struct {
@@ -502,8 +555,6 @@ func (o *completionOutbox) wake() {
 	}
 }
 
-// drain makes one pass over due notifications. Only one pass runs at a time,
-// so concurrent finalizers of one job never send twice.
 func (o *completionOutbox) drain() {
 	store := globalStore
 	if store == nil || !o.running.CompareAndSwap(false, true) {
@@ -517,20 +568,16 @@ func (o *completionOutbox) drain() {
 
 func (o *completionOutbox) deliver(store *JobStore, job *Job) {
 	job.mu.Lock()
-	target, claimed := job.claimCompletionLocked(o.now())
-	attempt := 0
-	if claimed {
-		attempt = job.CompletionNotify.Attempts + 1
-	}
+	attempt, claimed := job.claimCompletionLocked(o.now())
 	job.mu.Unlock()
 	if !claimed {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), completionSendTimeout)
-	route, detail, err := sendCompletion(ctx, job, target, attempt)
+	route, detail, err := sendCompletion(ctx, job, attempt)
 	cancel()
 	job.mu.Lock()
-	recorded := job.recordCompletionAttemptLocked(route, detail, err, o.now())
+	recorded := job.recordCompletionAttemptLocked(attempt.Generation, route, detail, err, o.now())
 	status := ""
 	if job.CompletionNotify != nil {
 		status = job.CompletionNotify.Status
@@ -540,37 +587,48 @@ func (o *completionOutbox) deliver(store *JobStore, job *Job) {
 		store.save(job)
 	}
 	if err != nil {
-		log.Printf("supervisor completion %s -> %s: attempt %d failed (%s): %v", job.ID, target, attempt, status, err)
+		log.Printf("supervisor completion %s -> %s: attempt %d failed (%s): %v", job.ID, attempt.Target, attempt.Attempt, status, err)
 	} else {
-		log.Printf("supervisor completion %s -> %s: delivered via %s (%s)", job.ID, target, route, detail)
+		log.Printf("supervisor completion %s -> %s: delivered via %s (%s)", job.ID, attempt.Target, route, detail)
 	}
 }
 
-// dueCompletions lists jobs whose completion callback is due, oldest id first.
 func (s *JobStore) dueCompletions(now time.Time) []*Job {
 	s.mu.RLock()
-	var due []*Job
+	var due, orphans []*Job
 	for _, job := range s.jobs {
 		job.mu.RLock()
-		n := job.CompletionNotify
-		ready := n != nil && (n.Status == completionWaiting || n.Status == completionPending) &&
-			isTerminalJobStatus(job.Status) && !now.Before(n.NextAttemptAt)
-		job.mu.RUnlock()
-		if ready {
-			due = append(due, job)
+		if n := job.CompletionNotify; n != nil {
+			switch {
+			case n.Status == completionPending && !now.Before(n.NextAttemptAt):
+				due = append(due, job)
+			case n.Status == completionWaiting && job.recovered && job.Status == "running":
+				orphans = append(orphans, job)
+			}
 		}
+		job.mu.RUnlock()
 	}
 	s.mu.RUnlock()
+	for _, job := range orphans {
+		s.reconcileRecovered(job)
+		job.mu.RLock()
+		if n := job.CompletionNotify; n != nil && n.Status == completionPending {
+			due = append(due, job)
+		}
+		job.mu.RUnlock()
+	}
 	sort.Slice(due, func(i, j int) bool { return due[i].ID < due[j].ID })
 	return due
 }
 
-// notifyCompletionWebhooks is called on every terminal transition. It wakes
-// the outbox; the outbox's periodic pass also covers transitions that happen
-// without this call, such as jobs reconciled at startup.
-func notifyCompletionWebhooks(job *Job) {
+func armCompletionNotification(job *Job) {
 	if job == nil {
 		return
 	}
-	globalCompletionOutbox.wake()
+	job.mu.Lock()
+	armed := job.armCompletionLocked()
+	job.mu.Unlock()
+	if armed {
+		globalCompletionOutbox.wake()
+	}
 }

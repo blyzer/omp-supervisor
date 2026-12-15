@@ -19,8 +19,7 @@ func configureCompletionPeers(t *testing.T) {
 	t.Setenv("SUPERVISOR_CALLBACK_WEBHOOKS", `[{"id":"fabric-steps","name":"Fabric steps","url":"http://127.0.0.1/fabric","key":"test-fabric"}]`)
 }
 
-// stubCompletionSends replaces the network send and the outbox clock.
-func stubCompletionSends(t *testing.T, send func(ctx context.Context, job *Job, target string, attempt int) (string, string, error)) *time.Time {
+func stubCompletionSends(t *testing.T, send func(ctx context.Context, job *Job, a completionAttempt) (string, string, error)) *time.Time {
 	t.Helper()
 	prevSend, prevNow := sendCompletion, globalCompletionOutbox.now
 	clock := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
@@ -30,27 +29,41 @@ func stubCompletionSends(t *testing.T, send func(ctx context.Context, job *Job, 
 	return &clock
 }
 
-func notifyingJob(id, status, target string) *Job {
-	return &Job{ID: id, Status: status, NotifyOnCompletion: true, ParentAgentID: target, CompletionNotify: newCompletionNotification(true, target)}
+func withoutAgents(t *testing.T) {
+	t.Helper()
+	prev := globalAgents
+	globalAgents = nil
+	t.Cleanup(func() { globalAgents = prev })
 }
 
-func TestCompletionOptInRequiresRoutableOrigin(t *testing.T) {
+func notifyingJob(id, status, target string) *Job {
+	return &Job{ID: id, Status: status, NotifyOnCompletion: true, ParentAgentID: "native-parent", CompletionNotify: newCompletionNotification(true, target)}
+}
+
+func notification(job *Job) completionNotification {
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	return *job.CompletionNotify
+}
+
+func TestCompletionOptInRequiresRoutableTarget(t *testing.T) {
 	configureCompletionPeers(t)
-	prevAgents := globalAgents
-	globalAgents = nil
-	t.Cleanup(func() { globalAgents = prevAgents })
-	for _, owner := range []string{"", "unregistered", "coding", "cos", "Chief of Staff", "Fabric steps"} {
-		if err := validateCompletionNotification(true, owner, callerIdentity{}); err == nil {
-			t.Errorf("opt-in accepted unroutable owner %q", owner)
+	withoutAgents(t)
+	for _, target := range []string{"", "unregistered", "coding", "cos", "Chief of Staff", "Fabric steps", "grok-unknown"} {
+		if err := validateCompletionNotification(true, target, callerIdentity{}); err == nil {
+			t.Errorf("opt-in accepted unroutable target %q", target)
 		}
 	}
 	if err := validateCompletionNotification(false, "native-parent", callerIdentity{}); err != nil {
 		t.Fatalf("ordinary native job rejected: %v", err)
 	}
-	for _, owner := range []string{"grok-coding", "fabric-steps"} {
-		if err := validateCompletionNotification(true, owner, callerIdentity{}); err != nil {
-			t.Fatalf("configured owner %s rejected: %v", owner, err)
+	for _, target := range []string{"grok-coding", "fabric-steps"} {
+		if err := validateCompletionNotification(true, target, callerIdentity{}); err != nil {
+			t.Fatalf("configured target %s rejected: %v", target, err)
 		}
+	}
+	if _, _, err := completionArgs(map[string]any{"completion_target": "grok-coding"}); err == nil {
+		t.Fatal("completion_target without notify_on_completion was accepted")
 	}
 }
 
@@ -81,46 +94,92 @@ func TestCallbackWebhooksStaySeparateFromGrokPeers(t *testing.T) {
 	}
 }
 
-func TestCompletionRouteToLiveAgentNeedsExactIDAndPromptOp(t *testing.T) {
+func TestCompletionAgentTargetNeedsExactIDAndPromptOp(t *testing.T) {
 	srv := newTestStack(t)
 	id, _ := registerTestAgent(t, srv, map[string]any{"machine": "mac", "name": "mac:fabric", "session_id": "sess-fabric"})
-	if route, _, err := resolveCompletionRoute(id); err != nil || route != completionRouteAgent {
-		t.Fatalf("route for exact agent id = %q, %v", route, err)
-	}
-	for _, alias := range []string{"mac:fabric", id[:len(id)-2]} {
-		if route, _, _ := resolveCompletionRoute(alias); route != "" {
-			t.Fatalf("alias %q routed to %s; only exact ids may", alias, route)
+	for _, ref := range []string{id, "sess-fabric"} {
+		if err := validateCompletionNotification(true, ref, callerIdentity{}); err != nil {
+			t.Fatalf("exact agent ref %q rejected without a policy: %v", ref, err)
 		}
 	}
-	if err := validateCompletionNotification(true, id, callerIdentity{}); err != nil {
-		t.Fatalf("agent route rejected without a policy: %v", err)
+	for _, alias := range []string{"mac:fabric", id[:len(id)-2]} {
+		if err := validateCompletionNotification(true, alias, callerIdentity{}); err == nil {
+			t.Fatalf("alias %q accepted; only exact ids may", alias)
+		}
+	}
+	writePolicy(t, `{"callers":{"ro":{"token_sha256":["{{ro}}"],"ops":["spawn"]},"ops":{"token_sha256":["{{ops}}"],"ops":["spawn","prompt"]}}}`)
+	if err := validateCompletionNotification(true, id, callerIdentity{Name: "ro"}); err == nil || !strings.Contains(err.Error(), "prompt op") {
+		t.Fatalf("caller without the prompt op may notify an agent: %v", err)
+	}
+	if err := validateCompletionNotification(true, id, callerIdentity{Name: "ops"}); err != nil {
+		t.Fatalf("caller with the prompt op rejected: %v", err)
+	}
+	if err := validateCompletionNotification(true, id, callerIdentity{Name: "gone", Removed: true}); err == nil {
+		t.Fatal("a caller the policy no longer configures may notify an agent")
 	}
 }
 
-func TestCompletionOutboxWaitsForTerminalStatusAndDeliversOnce(t *testing.T) {
+func TestCompletionTargetLeavesParentLinkageAlone(t *testing.T) {
+	dir := newTestStores(t)
+	fakeOmp(t, dir, "0")
+	configureCompletionPeers(t)
+	withoutAgents(t)
+	cases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{name: "explicit target", args: map[string]any{"completion_target": "grok-coding", "parent_agent_id": "native-parent"}, want: "grok-coding"},
+		{name: "fork-compatible target", args: map[string]any{"parent_agent_id": "fabric-steps"}, want: "fabric-steps"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"prompt": "step", "cwd": dir, "notify_on_completion": true}
+			for k, v := range tc.args {
+				args[k] = v
+			}
+			res, receipt := callTool(t, handleRun, args)
+			if res.IsError {
+				t.Fatalf("run failed: %v", receipt)
+			}
+			jobID := receipt["job_id"].(string)
+			waitForJobSettled(t, jobID)
+			job := globalStore.get(jobID)
+			job.mu.RLock()
+			parent, target := job.ParentAgentID, job.CompletionNotify.Target
+			job.mu.RUnlock()
+			if parent != tc.args["parent_agent_id"] || target != tc.want {
+				t.Fatalf("parent_agent_id = %q, target = %q; want linkage %v and target %s", parent, target, tc.args["parent_agent_id"], tc.want)
+			}
+		})
+	}
+}
+
+func TestCompletionOutboxWaitsForFinalizerAndDeliversOnce(t *testing.T) {
 	newTestStores(t)
 	var sends atomic.Int32
-	stubCompletionSends(t, func(_ context.Context, _ *Job, target string, _ int) (string, string, error) {
+	stubCompletionSends(t, func(context.Context, *Job, completionAttempt) (string, string, error) {
 		sends.Add(1)
 		return completionRouteWebhook, "HTTP 204", nil
 	})
 	job := notifyingJob("sub_notify_once", "running", "grok-coding")
 	globalStore.add(job)
-
 	globalCompletionOutbox.drain()
-	if got := sends.Load(); got != 0 {
-		t.Fatalf("running job sent %d completions", got)
-	}
 
 	job.mu.Lock()
 	job.Status = "canceled"
 	job.mu.Unlock()
+	globalCompletionOutbox.drain()
+	if got := sends.Load(); got != 0 {
+		t.Fatalf("an unfinalized job sent %d completions", got)
+	}
+
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			notifyCompletionWebhooks(job)
+			armCompletionNotification(job)
 			globalCompletionOutbox.drain()
 		}()
 	}
@@ -129,28 +188,24 @@ func TestCompletionOutboxWaitsForTerminalStatusAndDeliversOnce(t *testing.T) {
 	if got := sends.Load(); got != 1 {
 		t.Fatalf("concurrent finalizers sent %d completions, want exactly one", got)
 	}
-	job.mu.RLock()
-	n := *job.CompletionNotify
-	job.mu.RUnlock()
-	if n.Status != completionDelivered || n.Attempts != 1 || n.Route != completionRouteWebhook {
+	if n := notification(job); n.Status != completionDelivered || n.Attempts != 1 || n.Route != completionRouteWebhook {
 		t.Fatalf("notification after delivery = %+v", n)
 	}
 }
 
 func TestCompletionOutboxRetriesWithBackoffThenFails(t *testing.T) {
 	newTestStores(t)
-	clock := stubCompletionSends(t, func(context.Context, *Job, string, int) (string, string, error) {
+	clock := stubCompletionSends(t, func(context.Context, *Job, completionAttempt) (string, string, error) {
 		return "", "", errors.New("connection refused")
 	})
 	job := notifyingJob("sub_notify_retry", "error", "fabric-steps")
 	globalStore.add(job)
+	armCompletionNotification(job)
 
 	for attempt := 1; attempt <= completionMaxAttempts; attempt++ {
 		globalCompletionOutbox.drain()
-		globalCompletionOutbox.drain() // not due again before its backoff
-		job.mu.RLock()
-		n := *job.CompletionNotify
-		job.mu.RUnlock()
+		globalCompletionOutbox.drain()
+		n := notification(job)
 		if n.Attempts != attempt {
 			t.Fatalf("after pass %d attempts = %d", attempt, n.Attempts)
 		}
@@ -166,67 +221,107 @@ func TestCompletionOutboxRetriesWithBackoffThenFails(t *testing.T) {
 	}
 }
 
-func TestCompletionOutboxResumesAfterRestart(t *testing.T) {
+func TestCompletionToAgentStopsWhenPolicyNoLongerAllowsIt(t *testing.T) {
+	srv := newTestStack(t)
+	id, _ := registerTestAgent(t, srv, map[string]any{"machine": "mac", "name": "mac:parent", "session_id": "sess-parent"})
+	writePolicy(t, `{"callers":{"ro":{"token_sha256":["{{ro}}"],"ops":["spawn"]}}}`)
+	stubCompletionSends(t, sendCompletion)
+	job := notifyingJob("sub_notify_revoked", "done", id)
+	job.Caller = "ro"
+	globalStore.add(job)
+	armCompletionNotification(job)
+	globalCompletionOutbox.drain()
+	if n := notification(job); n.Status != completionFailed || n.Attempts != 1 || !strings.Contains(n.Error, "prompt op") {
+		t.Fatalf("revoked notification = %+v, want failed without retries", n)
+	}
+	if ag := globalAgents.get(id); len(ag.Queue) != 0 {
+		t.Fatalf("revoked caller still prompted the agent: %v", ag.Queue)
+	}
+}
+
+func TestCompletionOutboxSurvivesRestart(t *testing.T) {
 	dir := newTestStores(t)
 	var sends atomic.Int32
-	clock := stubCompletionSends(t, func(context.Context, *Job, string, int) (string, string, error) {
+	clock := stubCompletionSends(t, func(context.Context, *Job, completionAttempt) (string, string, error) {
 		if sends.Add(1) == 1 {
 			return "", "", errors.New("receiver down")
 		}
 		return completionRouteWebhook, "HTTP 200", nil
 	})
-	globalStore.add(notifyingJob("sub_notify_restart", "done", "fabric-steps"))
+	retrying := notifyingJob("sub_notify_restart", "done", "fabric-steps")
+	globalStore.add(retrying)
+	armCompletionNotification(retrying)
 	globalCompletionOutbox.drain()
+
+	globalStore.add(notifyingJob("sub_notify_unfinalized", "done", "fabric-steps"))
+
+	globalStore.add(&Job{ID: "sub_notify_legacy", Status: "done", NotifyOnCompletion: true, ParentAgentID: "grok-coding"})
 
 	reloaded, err := newJobStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	globalStore = reloaded
-	if due := reloaded.dueCompletions(*clock); len(due) != 0 {
-		t.Fatalf("a completion ran again before its backoff: %v", due)
+	due := reloaded.dueCompletions(*clock)
+	if len(due) != 1 || due[0].ID != "sub_notify_unfinalized" {
+		t.Fatalf("due right after restart = %v, want only the unfinalized job", due)
+	}
+	if n := notification(reloaded.get("sub_notify_legacy")); n.Status != completionSkipped {
+		t.Fatalf("legacy finished job = %+v, want skipped", n)
 	}
 	*clock = clock.Add(time.Hour)
-	due := reloaded.dueCompletions(*clock)
-	if len(due) != 1 || due[0].ID != "sub_notify_restart" {
-		t.Fatalf("restart lost the pending completion: %v", due)
-	}
 	globalCompletionOutbox.drain()
-	if got := sends.Load(); got != 2 {
-		t.Fatalf("sends = %d, want the retry after restart", got)
+	if got := sends.Load(); got != 3 {
+		t.Fatalf("sends = %d, want the retry and the unfinalized job after restart", got)
+	}
+	for _, id := range []string{"sub_notify_restart", "sub_notify_unfinalized"} {
+		if n := notification(reloaded.get(id)); n.Status != completionDelivered {
+			t.Fatalf("%s after restart = %+v", id, n)
+		}
 	}
 }
 
-func TestCompletionMigrationSkipsLegacyFinishedJobsAndArmsRecoveredOnes(t *testing.T) {
-	finished := &Job{ID: "sub_legacy_done", Status: "done", NotifyOnCompletion: true, ParentAgentID: "grok-coding"}
-	finished.migrateCompletionNotification()
-	if finished.CompletionNotify == nil || finished.CompletionNotify.Status != completionSkipped {
-		t.Fatalf("legacy finished job = %+v, want skipped (it may already have been notified)", finished.CompletionNotify)
-	}
-	running := &Job{ID: "sub_legacy_running", Status: "running", NotifyOnCompletion: true, ParentAgentID: "grok-coding"}
-	running.migrateCompletionNotification()
-	if running.CompletionNotify == nil || running.CompletionNotify.Status != completionWaiting {
-		t.Fatalf("legacy running job = %+v, want waiting", running.CompletionNotify)
-	}
-	plain := &Job{ID: "sub_plain", Status: "done"}
-	plain.migrateCompletionNotification()
-	if plain.CompletionNotify != nil {
-		t.Fatal("a job without opt-in gained a notification")
+func TestCompletionOutboxReconcilesAnOrphanedChild(t *testing.T) {
+	newTestStores(t)
+	var sends atomic.Int32
+	stubCompletionSends(t, func(context.Context, *Job, completionAttempt) (string, string, error) {
+		sends.Add(1)
+		return completionRouteWebhook, "HTTP 204", nil
+	})
+
+	job := notifyingJob("sub_notify_orphan", "running", "fabric-steps")
+	job.recovered = true
+	globalStore.add(job)
+	globalCompletionOutbox.drain()
+	job.mu.RLock()
+	status := job.Status
+	job.mu.RUnlock()
+	if status != "error" || sends.Load() != 1 || notification(job).Status != completionDelivered {
+		t.Fatalf("orphan status %s, sends %d, notification %+v", status, sends.Load(), notification(job))
 	}
 }
 
-func TestCompletionReopenRearmsNotification(t *testing.T) {
+func TestCompletionReopenSendsANewEvent(t *testing.T) {
 	job := notifyingJob("sub_reopen", "done", "grok-coding")
-	job.CompletionNotify.Status, job.CompletionNotify.Attempts = completionDelivered, 1
 	job.mu.Lock()
+	job.armCompletionLocked()
+	first, _ := job.claimCompletionLocked(time.Now())
+
 	job.resetCompletionNotificationLocked()
+	job.armCompletionLocked()
+	stale := job.recordCompletionAttemptLocked(first.Generation, completionRouteWebhook, "HTTP 204", nil, time.Now())
+	second, _ := job.claimCompletionLocked(time.Now())
+	n := *job.CompletionNotify
 	job.mu.Unlock()
-	if n := job.CompletionNotify; n.Status != completionWaiting || n.Attempts != 0 || n.Target != "grok-coding" {
-		t.Fatalf("reopened notification = %+v", n)
+	if stale || n.Status != completionPending || n.Attempts != 0 || n.Target != "grok-coding" {
+		t.Fatalf("a stale attempt settled the reopened notification: %+v", n)
+	}
+	if completionEventID(job.ID, first.Generation) == completionEventID(job.ID, second.Generation) {
+		t.Fatal("the second completion reused the first event id, so receivers would drop it")
 	}
 }
 
-func TestCompletionWebhookPostCarriesEventIDAndKey(t *testing.T) {
+func TestCompletionWebhookCarriesEventIDAndPolicyReasonWithoutLeakingURL(t *testing.T) {
 	var got map[string]any
 	var auth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -235,18 +330,24 @@ func TestCompletionWebhookPostCarriesEventIDAndKey(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	t.Setenv("SUPERVISOR_CALLBACK_WEBHOOKS", `[{"id":"fabric-steps","url":"`+srv.URL+`","key":"secret-key"}]`)
-	job := &Job{ID: "sub_post", Status: "done", Title: "step", Report: "ok"}
-	route, detail, err := sendCompletion(context.Background(), job, "fabric-steps", 3)
+	t.Setenv("SUPERVISOR_CALLBACK_WEBHOOKS", `[{"id":"fabric-steps","url":"`+srv.URL+`","key":"secret-key"},{"id":"fabric-down","url":"http://127.0.0.1:1/hook?token=url-secret","key":"k"}]`)
+	job := &Job{ID: "sub_post", Status: "error", ExitCode: 1, TerminationReason: providerPolicyReason, Title: "step", Report: "refused"}
+	route, detail, err := sendCompletion(context.Background(), job, completionAttempt{Target: "fabric-steps", Generation: 1, Attempt: 3})
 	if err != nil || route != completionRouteWebhook || detail != "HTTP 204" {
 		t.Fatalf("send = %q %q %v", route, detail, err)
 	}
-	if auth != "Bearer secret-key" || got["event_id"] != "sub_post:completion" || got["delivery_attempt"] != float64(3) || got["event"] != "job.terminal" {
+	text, _ := got["text"].(string)
+	if auth != "Bearer secret-key" || got["event_id"] != "sub_post:completion:1" || got["delivery_attempt"] != float64(3) ||
+		got["termination_reason"] != providerPolicyReason || !strings.Contains(text, "do not re-run it or resend its prompt") {
 		t.Fatalf("webhook request auth=%q body=%v", auth, got)
+	}
+	_, _, err = sendCompletion(context.Background(), job, completionAttempt{Target: "fabric-down", Generation: 1, Attempt: 1})
+	if err == nil || strings.Contains(err.Error(), "url-secret") || !strings.Contains(err.Error(), "fabric-down") {
+		t.Fatalf("unreachable webhook error = %v; want the id, never the URL", err)
 	}
 }
 
-func TestCompletionToAgentQueuesWithoutAborting(t *testing.T) {
+func TestCompletionToAgentQueuesOnceWithoutAborting(t *testing.T) {
 	srv := newTestStack(t)
 	for _, tc := range []struct {
 		name         string
@@ -262,10 +363,13 @@ func TestCompletionToAgentQueuesWithoutAborting(t *testing.T) {
 				body["capabilities"] = tc.capabilities
 			}
 			id, token := registerTestAgent(t, srv, body)
-			job := &Job{ID: "sub_agent_notice", Status: "done", Title: "step", Report: "all green"}
-			route, _, err := sendCompletion(context.Background(), job, id, 1)
-			if err != nil || route != completionRouteAgent {
-				t.Fatalf("send = %q %v", route, err)
+			job := &Job{ID: "sub_agent_notice", Status: "done", Title: "step", Report: "all green " + strings.Repeat("x", 3*maxDeliveryTextBytes)}
+			attempt := completionAttempt{Target: "sess-" + tc.wantMode, Generation: 1, Attempt: 1}
+			for range 2 {
+
+				if route, _, err := sendCompletion(context.Background(), job, attempt); err != nil || route != completionRouteAgent {
+					t.Fatalf("send = %q %v", route, err)
+				}
 			}
 			code, inbox := doJSON(t, http.MethodGet, srv.URL+"/api/agents/"+id+"/inbox?wait=0", token, nil)
 			if code != http.StatusOK {
@@ -277,7 +381,8 @@ func TestCompletionToAgentQueuesWithoutAborting(t *testing.T) {
 			}
 			first, _ := items[0].(map[string]any)
 			text, _ := first["text"].(string)
-			if first["mode"] != tc.wantMode || !strings.Contains(text, "sub_agent_notice finished with status done") || !strings.Contains(text, "all green") {
+			if first["mode"] != tc.wantMode || first["event_id"] != "sub_agent_notice:completion:1" ||
+				!strings.Contains(text, "sub_agent_notice finished with status done") || !strings.Contains(text, "all green") {
 				t.Fatalf("unexpected delivery: %v", first)
 			}
 		})
@@ -287,7 +392,7 @@ func TestCompletionToAgentQueuesWithoutAborting(t *testing.T) {
 func TestCompletionPayloadPreservesObservedTitleAndTimingOnly(t *testing.T) {
 	job := &Job{ID: "sub_notice", Status: "done", Title: "Launch name", Report: "Result"}
 	payload := buildCompletionPayload(job)
-	for _, absent := range []string{"session_title", "start_time", "end_time"} {
+	for _, absent := range []string{"session_title", "start_time", "end_time", "termination_reason"} {
 		if _, exists := payload[absent]; exists {
 			t.Fatalf("completion invented %s: %v", absent, payload)
 		}

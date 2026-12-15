@@ -227,6 +227,14 @@ type Job struct {
 	turnBusySince   time.Time `json:"-"`
 	lastTurnEndedAt time.Time `json:"-"`
 
+	Retry *retryState `json:"retry_state,omitempty"`
+
+	QuotaRecoveries int `json:"quota_recoveries,omitempty"`
+
+	TerminationReason string `json:"termination_reason,omitempty"`
+
+	quotaTimer *time.Timer `json:"-"`
+
 	backendMu        sync.Mutex `json:"-"`
 	backendDelivered bool       `json:"-"`
 
@@ -452,7 +460,10 @@ func (s *JobStore) loadAll() {
 		j.ackDurable = j.CaptureAcknowledged && j.CaptureAck != nil
 		j.recovered = true
 		j.migrateCompletionNotification()
+		s.restoreQuotaWait(&j)
 		s.reconcileRecovered(&j)
+
+		j.armCompletionLocked()
 		s.jobs[j.ID] = &j
 
 		s.armDeadlineLocked(&j)
@@ -484,12 +495,16 @@ func (s *JobStore) reconcileRecovered(j *Job) {
 	if j.EndTime.IsZero() {
 		j.EndTime = time.Now()
 	}
+	armed := j.armCompletionLocked()
 	j.mu.Unlock()
 	s.save(j)
+	if armed {
+		globalCompletionOutbox.wake()
+	}
 }
 
 func (j *Job) aliveLocked() bool {
-	return j.Backend != "" || isProcessAlive(j.PID)
+	return j.Backend != "" || isProcessAlive(j.PID) || j.quotaPausedLocked()
 }
 
 func generateJobID() string {
@@ -1147,7 +1162,6 @@ func promptSourceArg(args map[string]any) (*PromptSource, error) {
 }
 
 func registerTools(s *server.MCPServer) {
-	s.AddTool(mcp.NewTool("capabilities", mcp.WithDescription("Read hub feature availability for this caller. Use machines for target capabilities.")), handleCapabilities)
 	fallbackOption := mcp.WithString("fallback",
 		mcp.Description("Which models may run when the requested one fails. none: only the requested model; the child's fallback chains are off and a concrete-model job stops with termination_reason model_guard if another model answers. chain: the destination's configured fallback chains. A comma-separated list of provider/model selectors: only these, in order, after the requested model or the role's resolved model; for a role the list installs as that role's own chain and the model guard stays off because only the destination knows the role's concrete model. Default: none for a concrete model, chain for a role or the default model."),
 	)
@@ -1179,16 +1193,18 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("title", mcp.Description("Descriptive title for tracking")),
 		mcp.WithObject("options", mcp.Description("Agent backend machines only (machines lists their kind): vendor options such as repos, playbook_id, knowledge_ids, secret_ids, secret_env (host env var names sent as session secrets), max_acu_limit, platform, structured_output_schema. model picks the vendor mode; machines{machine} lists modes and inventories.")),
 		mcp.WithString("session_id", mcp.Description("Resume an existing OMP session by session ID; on an agent backend machine, attach to that vendor session and send the prompt to it")),
+		mcp.WithString("resume_job_id", mcp.Description("Runtime-owned: continue this exact finished OMP job with its original workspace, requested model, fallback and limits. Requires matching session_id, machine and parent.")),
 		mcp.WithString("resume", mcp.Description("Alias for session_id")),
 		mcp.WithBoolean("continue", mcp.Description("Continue the previous session in the working directory (-c)")),
 		mcp.WithBoolean("steerable", mcp.Description("Run the child in OMP RPC mode (omp --mode rpc) so it can be steered mid-run with steer/message (default: false = print mode)")),
 		fallbackOption,
 		mcp.WithString("parent_session_id", mcp.Description("Owning parent session identity (linkage only)")),
 		mcp.WithString("root_session_id", mcp.Description("Root session identity (linkage only)")),
-		mcp.WithString("parent_agent_id", mcp.Description("Parent agent identity (linkage only)")),
-		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion callback to parent_agent_id (default: false): a configured webhook id (grok-* from SUPERVISOR_COMPLETION_WEBHOOKS, any other from SUPERVISOR_CALLBACK_WEBHOOKS), or the exact id of a live registered agent (an aside prompt; needs the prompt op). Retried with backoff across Supervisor restarts; at least once, so deduplicate on the job id.")),
+		mcp.WithString("parent_agent_id", mcp.Description("Parent agent identity (linkage only); also the completion notice target when notify_on_completion is set without completion_target")),
+		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion notice (default: false) to completion_target, else parent_agent_id: a configured webhook id (grok-* from SUPERVISOR_COMPLETION_WEBHOOKS, others from SUPERVISOR_CALLBACK_WEBHOOKS) or the exact agent id or session id of a live registered agent (queued as an aside or follow-up; needs the prompt op). Retried with backoff across Supervisor restarts; at least once, so deduplicate on event_id.")),
+		mcp.WithString("completion_target", mcp.Description("Where the notify_on_completion notice goes instead of parent_agent_id, which then stays pure linkage. Requires notify_on_completion: true.")),
+		mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per launch. Repeating run with the same key and the same launch arguments returns the job it launched (idempotent_replay: true) instead of launching again; the same key with different arguments, or a launch interrupted by a Supervisor restart, is refused. Keys are scoped to the caller token and survive restarts. Linkage (parent_*, root_session_id, secondary_parents), source and caller_model_policy are not compared; the completion target is.")),
 		mcp.WithString("parent_tool_call_id", mcp.Description("Spawning parent tool call identity (linkage only)")),
-		mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per launch. Repeating run with the same key and the same launch arguments returns the job it launched (idempotent_replay: true) instead of launching again; the same key with different arguments is refused. Keys are scoped to the caller token and survive Supervisor restarts. Linkage fields (parent_*, root_session_id, secondary_parents) and source are not compared.")),
 		mcp.WithArray("secondary_parents", mcp.Description("Additional sessions allowed to observe this job and collect its result. Each entry is a root session id or {root_session_id, session_id|parent_agent_id}. The owning parent's own root_session_id is ignored. Observation only: only the owning parent_* identity may steer, cancel, or ack_capture.")),
 		mcp.WithArray("parents", mcp.Description("Alias for secondary_parents")),
 		mcp.WithArray("tools", mcp.Description("Allowlist of omp tool names the job may use (omp --tools); the access policy may cap it further, and an omitted list then becomes the cap"), mcp.WithStringItems()),
@@ -1196,6 +1212,10 @@ func registerTools(s *server.MCPServer) {
 		callerModelPolicyOption,
 	)
 	s.AddTool(runTool, handleRun)
+
+	s.AddTool(mcp.NewTool("capabilities",
+		mcp.WithDescription("Read which durable launch features this Supervisor supports for the calling caller: idempotency_key on run and schedule, and completion notices (notify_on_completion, completion_target). Use machines for launch targets."),
+	), handleCapabilities)
 
 	s.AddTool(mcp.NewTool("machines",
 		mcp.WithDescription("List launch targets: the Supervisor host, every administrator-configured remote alias, and agent backends (cloud agents such as devin, factory, cursor, grok-cloud, jules or copilot, or self-hosted agent servers of kind acp, grok-agent and codex-app-server; capabilities.launch.transport = their kind), even without live sessions. Returns machine ids for run.machine, optional declared host metadata, default_cwd and supported launch/session capabilities. An agent backend's capabilities.backend lists steer, resume, cancel and events; its optional steerMode says how steer input lands: \"steer\" reaches the running turn, \"follow_up\" waits until the current turn ends (absent: not stated). Configuration is not proof of reachability; this does not probe hosts. Use agents for registered sessions and running steerable jobs. With machine set to an agent backend: its modes and inventory kinds, or with inventory one inventory (e.g. sessions, playbooks, knowledge, secrets, snapshots, platform; self-hosted kinds: sessions, models, live)."),
@@ -1296,7 +1316,7 @@ func registerTools(s *server.MCPServer) {
 
 	if !disabledServices["schedule"] {
 		scheduleTool := mcp.NewTool("schedule",
-			mcp.WithDescription("Queue a prompt to run as a new child job once the target job reaches a terminal state (done/error/canceled). Survives supervisor restarts. If the target already finished, steer/message to it instead  -  that continues its session immediately."),
+			mcp.WithDescription("Queue a prompt to run after the target job finishes (done or error). Canceling the target also cancels its pending follow-ups. Survives supervisor restarts. To continue a finished job immediately, use steer/message."),
 			mcp.WithString("job_id", mcp.Description("Job ID to wait for (id is accepted as a deprecated alias)")),
 			mcp.WithString("id", mcp.Description("Deprecated alias for job_id")),
 			mcp.WithString("prompt", mcp.Required(), mcp.Description("Prompt for the follow-up job")),
@@ -1309,15 +1329,16 @@ func registerTools(s *server.MCPServer) {
 			mcp.WithString("title", mcp.Description("Descriptive title for the follow-up job")),
 			mcp.WithBoolean("steerable", mcp.Description("Start the follow-up job in RPC mode so it can be steered (default: false)")),
 			mcp.WithBoolean("resume", mcp.Description("Resume the target job's OMP session so the follow-up keeps its context (default: true)")),
-			mcp.WithString("parent_agent_id", mcp.Description("Originating agent for this follow-up (linkage only; not inherited from the target job)")),
-			mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion callback for the follow-up job to parent_agent_id, the same targets as run (default: false; not inherited)")),
+			mcp.WithString("parent_agent_id", mcp.Description("Originating agent for this follow-up (linkage only; not inherited from the target job); also the completion notice target when notify_on_completion is set without completion_target")),
+			mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion notice for the follow-up job, to the same targets as run (default: false; not inherited)")),
+			mcp.WithString("completion_target", mcp.Description("Where the follow-up's notice goes instead of parent_agent_id. Requires notify_on_completion: true.")),
 			mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per follow-up. Repeating schedule with the same key and arguments returns the schedule it created (idempotent_replay: true) instead of queueing another; the same key with different arguments is refused. Scoped to the caller token, separate from run keys, and survives Supervisor restarts.")),
 			fallbackOption,
 			callerModelPolicyOption,
 		)
 		s.AddTool(scheduleTool, handleSchedule)
-	}
 
+	}
 	if !disabledServices["cron"] {
 		cronTool := mcp.NewTool("cron",
 			mcp.WithDescription("Durable scheduled prompts. A cron runs its prompt as an ordinary Supervisor job on a schedule, survives Supervisor restarts, keeps a run history with every report, retries failures with backoff, and delivers results to targets. Actions: create, list, get, update, pause, resume, run (now), delete, history. Schedules: `every 2m`, `cron */15 * * * *` (or @hourly/@daily/@weekly), `at 2026-12-08T09:00:00Z`, `at 14:05`, `in 2h`. Targets (deliver): file[:/abs/path] (append or overwrite), agent:<agent id, session name, sub_ job or grok peer>, webhook:<url> (JSON POST; how a chat gateway plugs in), email:<addresses> (send_email on SUPERVISOR_EMAIL_MCP_URL, direct or via a code-mode gateway), or {type:mcp,url,tool,arguments} with {{title}}/{{text}}/{{report}} templates. Every run is also a job whose result, transcript and session stay reachable by job_id. A report of exactly [SILENT] is recorded but not delivered."),
@@ -1421,6 +1442,7 @@ type jobSpec struct {
 	RootSessionID      string
 	ParentAgentID      string
 	NotifyOnCompletion bool
+	CompletionTarget   string
 	ParentToolCallID   string
 	IdempotencyKey     string
 	IdempotencyScope   string
@@ -1442,6 +1464,8 @@ type jobSpec struct {
 	CallerModels *callerModelPolicy
 
 	InheritedModelRules []modelRule
+
+	resume *quotaResume
 }
 
 func startJob(spec jobSpec) (*Job, error) {
@@ -1450,7 +1474,7 @@ func startJob(spec jobSpec) (*Job, error) {
 	if spec.Prompt == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
-	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID, spec.Caller); err != nil {
+	if err := spec.checkCompletion(); err != nil {
 		return nil, err
 	}
 	if err := validateLaunchLimits(spec.Tools, spec.MaxCost); err != nil {
@@ -1468,6 +1492,9 @@ func startJob(spec jobSpec) (*Job, error) {
 	if b, alias, err := resolveBackend(spec.Machine); err != nil {
 		return nil, err
 	} else if b != nil {
+		if spec.resume != nil {
+			return nil, fmt.Errorf("machine %s is now an agent backend; job %s cannot continue its OMP session there", spec.Machine, spec.resume.job.ID)
+		}
 		return startBackendJob(spec, alias, b)
 	}
 	remote, err := resolveRemoteMachine(spec.Machine)
@@ -1518,7 +1545,7 @@ func startJob(spec jobSpec) (*Job, error) {
 
 	sessionID := normalizeSessionID(spec.SessionID)
 	if sessionID != "" {
-		if runningJob := store.findRunningJobBySessionID(sessionID); runningJob != nil {
+		if runningJob := store.findRunningJobBySessionID(sessionID); runningJob != nil && (spec.resume == nil || runningJob != spec.resume.job) {
 			return nil, fmt.Errorf("session %s is already running in job %s (pid %d)", sessionID, runningJob.ID, runningJob.PID)
 		}
 	}
@@ -1556,8 +1583,16 @@ func startJob(spec jobSpec) (*Job, error) {
 		title = extractTitle(spec.Prompt)
 	}
 
-	jobID := generateJobID()
-	logPath := filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))
+	var jobID, logPath string
+	logFlags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if spec.resume != nil {
+
+		jobID, logPath = spec.resume.job.ID, spec.resume.logPath
+		logFlags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	} else {
+		jobID = generateJobID()
+		logPath = filepath.Join(store.logsDir, fmt.Sprintf("%s.log", jobID))
+	}
 
 	execCtx, cancelFn := context.WithCancel(context.Background())
 	var cmd *exec.Cmd
@@ -1632,57 +1667,63 @@ func startJob(spec jobSpec) (*Job, error) {
 		env = append(env, p)
 	}
 
-	env = append(env, ompModelPolicyEnv)
+	env = append(env, ompModelPolicyEnv, "OMP_SUPERVISOR_CHILD=1")
 	cmd.Env = env
 	configureChildProcess(cmd)
 
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	logFile, err := os.OpenFile(logPath, logFlags, 0600)
 	if err != nil {
 		cancelFn()
 		return nil, fmt.Errorf("failed to open log file: %w", err)
 	}
 
-	job := &Job{
-		Machine:            spec.Machine,
-		ID:                 jobID,
-		SessionID:          sessionID,
-		ParentSessionID:    spec.ParentSessionID,
-		RootSessionID:      spec.RootSessionID,
-		ParentAgentID:      spec.ParentAgentID,
-		NotifyOnCompletion: spec.NotifyOnCompletion,
-		ParentToolCallID:   spec.ParentToolCallID,
-		CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID),
-		IdempotencyKey:     spec.IdempotencyKey,
-		IdempotencyScope:   spec.IdempotencyScope,
-		SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
-		MetadataVersion:    metadataVersion,
-		Model:              rawModel,
-		ModelRequested:     rawModel,
-		Fallback:           false,
-		FallbackPolicy:     plan.Policy,
-		AllowedModels:      plan.Allowed,
-		ModelRules:         modelRules,
-		Caller:             grant.Caller.Name,
-		Tools:              spec.Tools,
-		MaxCost:            spec.MaxCost,
-		ThinkingRequested:  thinking,
-		PolicyViolations:   append(nonEmpty(policyViolation), grant.Reports...),
-		Prompt:             spec.Prompt,
-		Source:             spec.Source,
-		Title:              title,
-		CWD:                cwd,
-		Yolo:               spec.Yolo,
-		MaxTime:            maxTime,
-		LogPath:            logPath,
-		Status:             "running",
-		Steerable:          spec.Steerable,
-		StartTime:          time.Now(),
-		cmd:                cmd,
-		cancelFn:           cancelFn,
-		monitorDone:        make(chan struct{}),
-	}
-	if spec.Steerable {
-		job.captureDone = make(chan struct{})
+	var job *Job
+	if spec.resume != nil {
+
+		job = spec.resume.job
+	} else {
+		job = &Job{
+			Machine:            spec.Machine,
+			ID:                 jobID,
+			SessionID:          sessionID,
+			ParentSessionID:    spec.ParentSessionID,
+			RootSessionID:      spec.RootSessionID,
+			ParentAgentID:      spec.ParentAgentID,
+			NotifyOnCompletion: spec.NotifyOnCompletion,
+			ParentToolCallID:   spec.ParentToolCallID,
+			CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.completionTarget()),
+			IdempotencyKey:     spec.IdempotencyKey,
+			IdempotencyScope:   spec.IdempotencyScope,
+			SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
+			MetadataVersion:    metadataVersion,
+			Model:              rawModel,
+			ModelRequested:     rawModel,
+			Fallback:           false,
+			FallbackPolicy:     plan.Policy,
+			AllowedModels:      plan.Allowed,
+			ModelRules:         modelRules,
+			Caller:             grant.Caller.Name,
+			Tools:              spec.Tools,
+			MaxCost:            spec.MaxCost,
+			ThinkingRequested:  thinking,
+			PolicyViolations:   append(nonEmpty(policyViolation), grant.Reports...),
+			Prompt:             spec.Prompt,
+			Source:             spec.Source,
+			Title:              title,
+			CWD:                cwd,
+			Yolo:               spec.Yolo,
+			MaxTime:            maxTime,
+			LogPath:            logPath,
+			Status:             "running",
+			Steerable:          spec.Steerable,
+			StartTime:          time.Now(),
+			cmd:                cmd,
+			cancelFn:           cancelFn,
+			monitorDone:        make(chan struct{}),
+		}
+		if spec.Steerable {
+			job.captureDone = make(chan struct{})
+		}
 	}
 
 	var stdin io.WriteCloser
@@ -1700,7 +1741,7 @@ func startJob(spec jobSpec) (*Job, error) {
 			return nil, fmt.Errorf("failed to open rpc stdout: %w", err)
 		}
 
-		stderrFile, err = os.OpenFile(logPath+".stderr", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		stderrFile, err = os.OpenFile(logPath+".stderr", logFlags, 0600)
 		if err != nil {
 			stdin.Close()
 			stdout.Close()
@@ -1722,7 +1763,9 @@ func startJob(spec jobSpec) (*Job, error) {
 		cancelFn()
 		return nil, fmt.Errorf("failed to start omp: %w", err)
 	}
-	job.PID = cmd.Process.Pid
+	if spec.resume == nil {
+		job.PID = cmd.Process.Pid
+	}
 	if remote != nil {
 		if _, err := stdin.Write(remoteInit); err != nil {
 			stdin.Close()
@@ -1734,19 +1777,25 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 	}
 
-	if limit > 0 {
-		job.Deadline = job.StartTime.Add(limit)
-	}
-	store.add(job)
-	job.mu.Lock()
-	store.armDeadlineLocked(job)
-	job.mu.Unlock()
 	var child *rpcChild
-	if spec.Steerable {
+	if spec.resume != nil {
+		if child, err = store.attachQuotaResume(spec, grant.ModelRules, cmd, cancelFn, stdin, stdout, logFile, stderrFile); err != nil {
+			return nil, err
+		}
+	} else {
+		if limit > 0 {
+			job.Deadline = job.StartTime.Add(limit)
+		}
+		store.add(job)
 		job.mu.Lock()
-		child = startRPCChild(store, job, stdin, stdout, logFile, spec.Prompt)
-		job.rpc = child
+		store.armDeadlineLocked(job)
 		job.mu.Unlock()
+		if spec.Steerable {
+			job.mu.Lock()
+			child = startRPCChild(store, job, stdin, stdout, logFile, spec.Prompt)
+			job.rpc = child
+			job.mu.Unlock()
+		}
 	}
 
 	exited := make(chan struct{})
@@ -1756,9 +1805,15 @@ func startJob(spec jobSpec) (*Job, error) {
 
 	go func() {
 		defer close(job.monitorDone)
+		defer cancelFn()
+		paused := false
 		if child != nil {
 
-			defer compressCaptureLogged(store, job)
+			defer func() {
+				if !paused {
+					compressCaptureLogged(store, job)
+				}
+			}()
 		}
 		defer logFile.Close()
 		if stderrFile != nil {
@@ -1791,6 +1846,14 @@ func startJob(spec jobSpec) (*Job, error) {
 		}
 
 		job.mu.Lock()
+		if job.quotaPausedLocked() {
+
+			paused = true
+			store.releasePausedWorkerLocked(job)
+			job.mu.Unlock()
+			store.save(job)
+			return
+		}
 		if job.EndTime.IsZero() {
 			job.EndTime = time.Now()
 		}
@@ -1816,11 +1879,13 @@ func startJob(spec jobSpec) (*Job, error) {
 			}
 		}
 		job.rpc = nil
+
+		job.finishCaptureLocked()
 		job.mu.Unlock()
 
 		job.refreshSessionMetadata()
 		store.save(job)
-		notifyCompletionWebhooks(job)
+		armCompletionNotification(job)
 
 		if schedules != nil || globalCrons != nil {
 			schedules.onJobTerminal(job.ID)
@@ -1900,32 +1965,16 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-
+	notify, completionTarget, err := completionArgs(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	idempotencyKey, err := idempotencyKeyArg(args)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	caller := callerFrom(ctx)
-	idempotencyScopeID := ""
-	if idempotencyKey != "" {
-		if globalIdempotency == nil {
-			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil
-		}
-		idempotencyScopeID = idempotencyScope(caller)
-		jobID, fresh, err := globalIdempotency.begin(idempotencyRun, idempotencyScopeID, idempotencyKey, runFingerprint(args))
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		if !fresh {
-			job := globalStore.get(jobID)
-			if job == nil {
-				return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q launched job %s, which is no longer retained", idempotencyKey, jobID)), nil
-			}
-			return runReceipt(job, true)
-		}
-	}
 
-	job, err := startJob(jobSpec{
+	spec := jobSpec{
 		Prompt:             prompt,
 		Source:             source,
 		Machine:            getStringArg(args, "machine", ""),
@@ -1938,10 +1987,9 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		ParentSessionID:    getStringArg(args, "parent_session_id", ""),
 		RootSessionID:      getStringArg(args, "root_session_id", ""),
 		ParentAgentID:      getStringArg(args, "parent_agent_id", ""),
-		NotifyOnCompletion: getBoolArg(args, "notify_on_completion", false),
+		NotifyOnCompletion: notify,
+		CompletionTarget:   completionTarget,
 		ParentToolCallID:   getStringArg(args, "parent_tool_call_id", ""),
-		IdempotencyKey:     idempotencyKey,
-		IdempotencyScope:   idempotencyScopeID,
 		Yolo:               getBoolArg(args, "yolo", false),
 		Continue:           getBoolArg(args, "continue", false),
 		Steerable:          getBoolArg(args, "steerable", false),
@@ -1950,23 +1998,70 @@ func handleRun(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolR
 		SecondaryParents:   secondary,
 		Tools:              tools,
 		MaxCost:            maxCost,
-		Caller:             caller,
+		Caller:             callerFrom(ctx),
 		CallerModels:       callerModels,
-	})
-	if err != nil {
-		if idempotencyKey != "" {
-			globalIdempotency.abort(idempotencyRun, idempotencyScopeID, idempotencyKey)
-		}
-		return mcp.NewToolResultError(err.Error()), nil
 	}
 	if idempotencyKey != "" {
-		globalIdempotency.finish(idempotencyRun, idempotencyScopeID, idempotencyKey, job.ID)
+		if globalIdempotency == nil {
+			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil
+		}
+		spec.IdempotencyKey, spec.IdempotencyScope = idempotencyKey, idempotencyScope(spec.Caller)
+		jobID, fresh, err := globalIdempotency.beginRequest(ctx, idempotencyRun, spec.IdempotencyScope, idempotencyKey, runFingerprint(args), args)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if !fresh {
+			return replayRun(spec, jobID)
+		}
+		reserved := true
+
+		defer func() {
+			if reserved {
+				globalIdempotency.abort(idempotencyRun, spec.IdempotencyScope, idempotencyKey)
+			}
+		}()
+		job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		reserved = false
+		globalIdempotency.finish(idempotencyRun, spec.IdempotencyScope, idempotencyKey, job.ID)
+		return runReceipt(job, false)
+	}
+	job, err := launchRun(spec, getStringArg(args, "resume_job_id", ""))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return runReceipt(job, false)
 }
 
-// runReceipt is run's result for a new launch, or for the earlier launch an
-// idempotency_key replay returns (replay=true; status is the job's current one).
+func launchRun(spec jobSpec, resumeJobID string) (*Job, error) {
+	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.completionTarget(), spec.Caller); err != nil {
+		return nil, err
+	}
+	if resumeJobID != "" {
+		return resumeOwnedJob(resumeJobID, spec)
+	}
+	return startJob(spec)
+}
+
+func replayRun(spec jobSpec, jobID string) (*mcp.CallToolResult, error) {
+	job := globalStore.get(jobID)
+	if job == nil {
+		return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q launched job %s, which is no longer retained", spec.IdempotencyKey, jobID)), nil
+	}
+	job.mu.RLock()
+	spec.Machine = job.Machine
+	job.mu.RUnlock()
+	if err := preflightLaunch(spec); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := spec.checkCompletion(); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return runReceipt(job, true)
+}
+
 func runReceipt(job *Job, replay bool) (*mcp.CallToolResult, error) {
 	job.mu.RLock()
 	respData := map[string]any{
@@ -2127,12 +2222,8 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	if !j.Deadline.IsZero() {
 		out["deadline"] = j.Deadline.UTC().Format(time.RFC3339)
 	}
-
-	if j.Status == "error" && j.ExitCode == 124 {
-		out["termination_reason"] = "timed_out"
-	}
-	if j.Status == "error" && j.ExitCode == modelGuardExit {
-		out["termination_reason"] = "model_guard"
+	if reason := j.terminationReasonLocked(); reason != "" {
+		out["termination_reason"] = reason
 	}
 	if j.FallbackPolicy != "" {
 		out["fallback_policy"] = j.FallbackPolicy
@@ -2168,6 +2259,16 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	if line := j.modelLineLocked(); line != "" {
 		out["model_line"] = line
 	}
+
+	var retry *retryState
+	if j.Status == "running" && j.Retry != nil && (j.Retry.recovery() || time.Now().Before(j.Retry.until())) {
+		retry = j.Retry
+	}
+	out["retry_state"] = retry
+
+	if j.QuotaRecoveries > 0 {
+		out["quota_recoveries"] = j.QuotaRecoveries
+	}
 	if j.Caller != "" {
 		out["caller"] = j.Caller
 	}
@@ -2192,6 +2293,40 @@ func (j *Job) addExecutionMetadataLocked(out map[string]any) {
 	if len(j.SecondaryParents) > 0 {
 		out["secondary_parents"] = append([]JobParent(nil), j.SecondaryParents...)
 	}
+	if n := j.CompletionNotify; n != nil {
+		view := map[string]any{"target": n.Target, "status": n.Status}
+		if n.Route != "" {
+			view["route"] = n.Route
+		}
+		if n.Attempts > 0 {
+			view["attempts"] = n.Attempts
+		}
+		if !n.NextAttemptAt.IsZero() {
+			view["next_attempt_at"] = n.NextAttemptAt
+		}
+		if !n.DeliveredAt.IsZero() {
+			view["delivered_at"] = n.DeliveredAt
+		}
+		if n.Error != "" {
+			view["error"] = n.Error
+		}
+		out["completion_notification"] = view
+	}
+}
+
+func (j *Job) terminationReasonLocked() string {
+	if j.Status != "error" {
+		return ""
+	}
+	switch {
+	case j.TerminationReason != "":
+		return j.TerminationReason
+	case j.ExitCode == modelGuardExit:
+		return "model_guard"
+	case j.ExitCode == 124:
+		return "timed_out"
+	}
+	return ""
 }
 
 func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -2239,7 +2374,7 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	}
 
 	job.mu.Lock()
-	if job.Status != "running" || !isProcessAlive(job.PID) {
+	if job.Status != "running" || !job.aliveLocked() {
 		if job.Status == "running" {
 			job.Status = "error"
 			if job.EndTime.IsZero() {
@@ -2274,6 +2409,8 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	if job.EndTime.IsZero() {
 		job.EndTime = time.Now()
 	}
+
+	job.endQuotaWaitLocked()
 	job.mu.Unlock()
 
 	if cancelFn != nil {
@@ -2300,7 +2437,7 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 
 	job.refreshSessionMetadata()
 	globalStore.save(job)
-	notifyCompletionWebhooks(job)
+	armCompletionNotification(job)
 
 	if globalSchedules != nil || globalCrons != nil {
 		globalSchedules.onJobTerminal(id)
@@ -2427,6 +2564,7 @@ func main() {
 	if !disabledServices["callbacks"] {
 		startCompletionOutbox()
 	}
+	globalStore.resumeQuotaWaits()
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")
 	} else if globalAgents.auth.tokenPath != "" {

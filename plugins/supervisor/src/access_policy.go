@@ -324,6 +324,10 @@ func (r *callerRule) allowsOp(tool string, args map[string]any) bool {
 	if r == nil || r.Ops == nil {
 		return true
 	}
+
+	if tool == "capabilities" && (r.allowsOp("run", nil) || r.allowsOp("schedule", nil)) {
+		return true
+	}
 	for _, op := range r.Ops {
 		if op == tool || (op == "spawn" && tool == "run") {
 			return true
@@ -337,6 +341,9 @@ func (r *callerRule) allowsOp(tool string, args map[string]any) bool {
 
 func (r *callerRule) listsOp(tool string) bool {
 	if r == nil || r.Ops == nil {
+		return true
+	}
+	if tool == "capabilities" && (r.listsOp("run") || r.listsOp("schedule")) {
 		return true
 	}
 	for _, op := range r.Ops {

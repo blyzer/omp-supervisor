@@ -36,7 +36,7 @@ npm run build:hub
 
 This installs a platform-specific binary under `~/.omp/supervisor/bin/`. A running service is left alone. Check `/supervisor status` for the connected distribution and confirmed retry support. Restart your existing hub separately when ready to switch binaries.
 
-Local bootstrap selects an absolute `SUPERVISOR_BINARY` path first. Otherwise it uses the locally built fork unless you explicitly select a GitHub release repository with `SUPERVISOR_RELEASE_REPO=owner/repo`. Without either, ordinary jobs can use the upstream Xytronix v0.7.2 release. The downloaded binary cache includes repository, version and platform. A custom release must provide matching v0.7.2 assets and SHA256SUMS.
+Local bootstrap selects an absolute `SUPERVISOR_BINARY` path first. Otherwise it uses the locally built fork unless you explicitly select a GitHub release repository with `SUPERVISOR_RELEASE_REPO=owner/repo`. Without either, ordinary jobs can use the upstream Xytronix v0.10.0 release. The downloaded binary cache includes repository, version and platform. A custom release must provide matching v0.10.0 assets and SHA256SUMS.
 
 The client checks the caller's `capabilities` response before every keyed spawn or schedule. An unavailable, denied or incompatible response stops the launch. Ordinary unkeyed calls still work on older hubs. Hub discovery includes implementation identity, per-operation permissions and readiness, plus per-action cron permissions. Target availability and resource limits still depend on the selected machine.
 
@@ -174,6 +174,16 @@ At session start the plugin checks the OMP tool catalog for `cron`. If another t
 
 If your `omp` build already provides a native `remote` tool, the plugin leaves it in place and disables its own job tracker so jobs are not tracked twice. In that case, `/supervisor jobs` reads this session's jobs directly from the hub.
 
+### Retrying a launch and receiving completion
+
+Give `remote` `spawn` or `schedule` an `idempotencyKey` when you need to retry after losing a response. Reuse the key with the same arguments to retrieve the original job or schedule. Changing the request under the same key is an error. Keys are scoped to the caller and operation. Anonymous callers share a scope, so use a project-specific prefix. If the hub cannot confirm what happened before a crash, inspect `jobs` rather than launching a duplicate.
+
+To request a notification, set `notifyOnCompletion: true` and `parentAgentId` to a configured webhook ID or an exact registered agent or session ID. Agent delivery requires permission to prompt the recipient. The hub persists pending notifications and retries failed deliveries across restarts. Webhook consumers should deduplicate on `event_id`, since delivery is at least once.
+
+Direct MCP clients can check `capabilities` before asking `run` or `schedule` for `idempotency_key`, `notify_on_completion` and `completion_target`. The target is separate from the job's `parent_agent_id` linkage. The plugin refuses an unsupported keyed launch rather than silently dropping the key.
+
+Based on [Blyzer's keyed launches and completion callbacks](https://github.com/blyzer/omp-supervisor/pull/1).
+
 ### Live tracking and transcripts
 
 Spawned jobs are tracked by the session that started them. The plugin selects the first available integration:
@@ -205,6 +215,15 @@ Use `machines` separately for target features. Launches still enforce machine an
 `SUPERVISOR_CALLBACK_WEBHOOKS` entry. The launch validates the specific target.
 Discovery never contacts a receiver or lists target IDs, endpoints or credentials.
 
+### Upgrading from the 0.7.2 fork
+
+Keep the same data directory and caller identity. Stop the older hub before
+starting this one. Drain outstanding callbacks before upgrading because 0.10
+adds a generation to the delivery ID. Previously reserved format 2 keys keep
+their original argument comparison, including `parent_agent_id`. Replay them
+with the original request. New launches use upstream 0.10 semantics.
+Use the locally built fork for service switches and opt-in peer questions.
+
 ### Idempotent launches and completion callbacks
 
 These two `run` options are for programs that launch jobs on their own schedule and must survive their own restarts, such as workflow engines.
@@ -216,15 +235,15 @@ These two `run` options are for programs that launch jobs on their own schedule 
   - Linkage (`parent_*`, `root_session_id`, `secondary_parents`) and `source` are never compared, so a client that restarted can retry with new linkage.
   - **Scope and storage:** keys are scoped to the caller token from `policy.json` and to the tool, so `run` and `schedule` keys never collide. All anonymous callers share one scope, so prefix keys with your own identity. Reservations are fsynced under `<SUPERVISOR_DATA_DIR>/idempotency` before the call takes effect and survive restarts. `jobs` shows each job's key.
   - **Interrupted calls:** if the hub stops mid-call and the job or schedule was never recorded, the key turns `indeterminate` and the call fails rather than risk a duplicate. Inspect `jobs`, then use a new key. A call that failed with an error releases its key.
-  - A second call with the same key while the first is still in progress fails with "still in progress". Repeat it shortly.
+  - A concurrent call waits up to 30 seconds for the first launch. If it is still in progress, retry later with the same key.
   - The `remote` tool passes the key as `idempotencyKey` on `spawn` and `schedule`.
-- **`notify_on_completion` with `parent_agent_id`:** sends one callback when the job reaches `done`, `error`, or `canceled`. The target is one of:
+- **`notify_on_completion` with `completion_target` (defaults to `parent_agent_id`):** sends one callback when the job reaches `done`, `error`, or `canceled`. The target is one of:
   - a `grok-*` peer from `SUPERVISOR_COMPLETION_WEBHOOKS`
   - any other webhook id from `SUPERVISOR_CALLBACK_WEBHOOKS` (same `id`/`name`/`url`/`key` objects; ids are lowercase letters and digits joined by hyphens and must not start with `grok-`)
   - the exact `agt_` id or session id of a live registered agent. The callback is an `aside` prompt, or a `follow_up` for older bridges. The launching caller needs the `prompt` op. Names and id prefixes never match.
-- **Callback delivery:** webhooks receive the `job.terminal` JSON payload with `Authorization: Bearer <key>`, an `event_id` (`<job_id>:completion`), and `delivery_attempt`.
+- **Callback delivery:** webhooks receive the `job.terminal` JSON payload with `Authorization: Bearer <key>`, an `event_id` (`<job_id>:completion:<generation>`), and `delivery_attempt`.
   - The callback state lives in the job record. Failed deliveries retry with the cron outbox backoff (`30s`, `2m`, `10m`, `30m`, `1h`; 6 attempts) and continue after a hub restart. `status` and `jobs` show the job, and the job file holds `completion_notify`.
-  - Delivery is at least once, so deduplicate on `event_id` or the job id.
+  - Delivery is at least once, so deduplicate on the full `event_id`.
   - Jobs that were running when the hub stopped are notified once they are reconciled. Jobs that had already finished before this version are not re-notified.
 
 ### Waves and linked parents
@@ -542,6 +561,15 @@ Before launching on an `omp` host, the Supervisor queries `omp models --policy -
 - Canonical `provider/id:level` selectors and explicit `fallback` entries are rewritten to the destination's configured route when the destination maps them.
 - Child `omp` processes run with `OMP_MODEL_POLICY=enforce` so they apply the host policy to their own model switches.
 - **`fallback` modes:** A concrete `model` defaults to `none` (no fallback chains; if another model answers, the model guard stops the job with `termination_reason` set to `model_guard` and exit code `125`). `chain` uses the destination's fallback chains (the default for roles and the default model). A comma-separated list of concrete `provider/model` selectors allows only those fallbacks in order.
+- To keep a role on its configured model, pass `model: "@task", fallback: "none"`. This disables automatic fallback in the child. The separate model guard applies to concrete model IDs, not role names.
+
+### Waiting for a provider retry
+
+When an `omp` RPC worker announces a retry, Supervisor keeps the job running during the wait. `status` and `events` expose `retry_state` with the attempt, retry budget, delay, start time and sanitized error. The field returns to `null` when the wait ends.
+
+The plugin notifies the parent of rate limits and other waits of at least a minute without releasing the job's result or its wave. The notification gives the next attempt time. The job deadline still applies: use `extend` if the worker needs more time, or `cancel` to stop it. Whether the worker waits for a quota reset depends on the destination's `omp` retry settings.
+
+If normal retries run out and the provider gives a usable quota reset time, Supervisor can pause the job and resume the same session at most twice. Pauses survive a Supervisor restart. `retry_state.recoveryAttempt` identifies a pending recovery and `quota_recoveries` counts automatic resumptions. Recovery never extends the original deadline, raises the cost limit or undoes a cancellation.
 
 ### Model policy on agent backends
 
@@ -563,11 +591,11 @@ Agent backends participate in model rules through their model IDs:
 
 ### One-shot follow-ups with `schedule`
 
-Use `remote` op `schedule` (MCP tool `schedule`) to queue a prompt that starts automatically when a target job reaches a terminal state (`done`, `error`, or `canceled`).
+Use `remote` op `schedule` (MCP tool `schedule`) to queue a prompt that starts when a target finishes (`done` or `error`). Canceling the target also cancels pending follow-ups.
 
 - Schedules are persisted in `<SUPERVISOR_DATA_DIR>/schedules` and survive Supervisor restarts.
 - `machine`, `cwd`, and `model` default to the target job's values (`thinking` inherits when `model` is inherited). `resume` defaults to `true` so the follow-up continues the target's `omp` session (`-r`).
-- If the target job is already finished, the follow-up starts immediately.
+- If the target job is already finished, the follow-up starts immediately. With `resume` enabled, a missing session fails the schedule instead of starting from scratch.
 - Cancel a pending schedule with `remote` op `cancel` and `scheduleId: "sch_..."`.
 - Pass `idempotency_key` (`idempotencyKey` in `remote`) to make retries safe: repeating the call returns the existing schedule instead of queueing a second follow-up (see [Idempotent launches and completion callbacks](#idempotent-launches-and-completion-callbacks)).
 
@@ -700,8 +728,8 @@ Registrations persist under `<SUPERVISOR_DATA_DIR>/agents/`. Without a heartbeat
 | `SUPERVISOR_CAPTURE_ARCHIVE_RETENTION_DAYS` | `30` | Server | Days (`1..365`) to retain archived captures before cleanup. |
 | `SUPERVISOR_CAPTURE_FORBIDDEN` | Unset | Server | Path subtree blocked from capture archiving. |
 | `SUPERVISOR_PUBLIC_BASE_URL` | Unset | Server | Public base URL for webhook answer callbacks. |
-| `SUPERVISOR_COMPLETION_WEBHOOKS` | Unset | Server | JSON array of explicit opt-in Grok webhook peer definitions (`grok-*` ids). |
-| `SUPERVISOR_CALLBACK_WEBHOOKS` | Unset | Server | JSON array of completion callback webhooks with non-`grok-*` ids, the same `id`/`name`/`url`/`key` shape. Targets for `notify_on_completion`. |
+| `SUPERVISOR_COMPLETION_WEBHOOKS` | Unset | Server | JSON array of opt-in `grok-*` webhook peers. |
+| `SUPERVISOR_CALLBACK_WEBHOOKS` | Unset | Server | JSON array of other completion targets, each with `id`, `name`, `url` and `key`. |
 | `SUPERVISOR_URL` | Connection file, then local hub | Client | Hub base URL. |
 | `SUPERVISOR_TOKEN` | Connection file, then local token | Client | Hub enrollment token. |
 | `SUPERVISOR_CALLER_TOKEN` | Connection file `caller_token` | Client | Secret token sent in `X-Supervisor-Caller-Token` for `policy.json`. |

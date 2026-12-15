@@ -299,9 +299,6 @@ func startBackendJob(spec jobSpec, alias string, b agentBackend) (*Job, error) {
 	if f := strings.TrimSpace(spec.Fallback); f != "" && f != "none" {
 		return nil, fmt.Errorf("machine %q is a %s backend: model fallback is not available", alias, b.Kind())
 	}
-	if err := validateCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID, spec.Caller); err != nil {
-		return nil, err
-	}
 	opts, err := spawnOptions(spec.Options, b, alias)
 	if err != nil {
 		return nil, err
@@ -387,7 +384,7 @@ func startBackendJob(spec jobSpec, alias string, b agentBackend) (*Job, error) {
 		ParentAgentID:      spec.ParentAgentID,
 		NotifyOnCompletion: spec.NotifyOnCompletion,
 		ParentToolCallID:   spec.ParentToolCallID,
-		CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.ParentAgentID),
+		CompletionNotify:   newCompletionNotification(spec.NotifyOnCompletion, spec.completionTarget()),
 		IdempotencyKey:     spec.IdempotencyKey,
 		IdempotencyScope:   spec.IdempotencyScope,
 		SecondaryParents:   mergeSecondaryParents(nil, spec.SecondaryParents, spec.RootSessionID),
@@ -568,7 +565,7 @@ func (s *JobStore) finishBackendJob(j *Job, schedules *ScheduleStore) {
 	}
 	j.mu.Unlock()
 	s.save(j)
-	notifyCompletionWebhooks(j)
+	armCompletionNotification(j)
 	if schedules != nil || globalCrons != nil {
 		schedules.onJobTerminal(j.ID)
 	}
@@ -788,7 +785,7 @@ func cancelBackendJob(ctx context.Context, j *Job) (map[string]any, error) {
 	globalStore.save(j)
 	if wasRunning {
 		appendBackendEvents(logPath, nil, "canceled")
-		notifyCompletionWebhooks(j)
+		armCompletionNotification(j)
 		if globalSchedules != nil || globalCrons != nil {
 			globalSchedules.onJobTerminal(j.ID)
 		}

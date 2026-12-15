@@ -49,6 +49,7 @@ func safeChildEvent(line []byte) bool {
 		"message_start", "message_update", "message_end",
 		"tool_execution_start", "tool_execution_update", "tool_execution_end",
 		"model_changed", "thinking_level_changed",
+		"auto_retry_start", "auto_retry_end",
 		"retry_fallback_applied", "retry_fallback_succeeded":
 		return true
 	default:

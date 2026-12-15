@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,15 +17,15 @@ import (
 
 const (
 	idempotencyKeyMaxBytes = 256
-	idempotencyFormat      = 2
+	idempotencyFormat      = 1
 
 	idempotencyLaunching     = "launching"
 	idempotencyLaunched      = "launched"
 	idempotencyIndeterminate = "indeterminate"
 )
 
-// idempotencyKind names the tool a key belongs to. Each tool has its own key
-// namespace, so one key may name both a run and a schedule.
+var idempotencyInflightWait = 30 * time.Second
+
 type idempotencyKind string
 
 const (
@@ -32,7 +33,6 @@ const (
 	idempotencySchedule idempotencyKind = "schedule"
 )
 
-// noun is what the kind creates, for messages.
 func (k idempotencyKind) noun() string {
 	if k == idempotencySchedule {
 		return "schedule"
@@ -40,15 +40,6 @@ func (k idempotencyKind) noun() string {
 	return "job"
 }
 
-// idempotencyRecord reserves one idempotency_key for one caller and tool.
-//
-// The record is written and fsynced before the operation starts. A retry with
-// the same key and arguments then returns the recorded job or schedule instead
-// of creating a second one. A Supervisor crash in the middle leaves the record
-// in launching, and startup either links it to the job or schedule the
-// operation persisted or marks it indeterminate. An indeterminate key fails
-// closed: something may have started, so the caller must inspect jobs and
-// choose a new key.
 type idempotencyRecord struct {
 	Format      int             `json:"format"`
 	Kind        idempotencyKind `json:"kind"`
@@ -61,13 +52,15 @@ type idempotencyRecord struct {
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
-// idempotencyLookup finds what an interrupted operation persisted, by kind.
 type idempotencyLookup func(kind idempotencyKind, scope, key string) string
 
 type IdempotencyStore struct {
 	mu      sync.Mutex
 	dir     string
+	lookup  idempotencyLookup
 	records map[string]*idempotencyRecord
+
+	inflight map[string]chan struct{}
 }
 
 var globalIdempotency *IdempotencyStore
@@ -77,7 +70,7 @@ func newIdempotencyStore(baseDir string, lookup idempotencyLookup) (*Idempotency
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create idempotency dir: %w", err)
 	}
-	s := &IdempotencyStore{dir: dir, records: make(map[string]*idempotencyRecord)}
+	s := &IdempotencyStore{dir: dir, lookup: lookup, records: make(map[string]*idempotencyRecord), inflight: make(map[string]chan struct{})}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -106,15 +99,13 @@ func newIdempotencyStore(baseDir string, lookup idempotencyLookup) (*Idempotency
 			continue
 		}
 		if rec.State == idempotencyLaunching {
-			s.recoverLocked(id, &rec, lookup)
+			s.recoverLocked(id, &rec)
 		}
 		s.records[id] = &rec
 	}
 	return s, nil
 }
 
-// supervisorIdempotencyLookup resolves interrupted operations against the
-// job and schedule stores loaded at startup.
 func supervisorIdempotencyLookup(kind idempotencyKind, scope, key string) string {
 	switch kind {
 	case idempotencyRun:
@@ -131,10 +122,8 @@ func supervisorIdempotencyLookup(kind idempotencyKind, scope, key string) string
 	return ""
 }
 
-// recoverLocked settles an operation the previous Supervisor process never
-// finished recording.
-func (s *IdempotencyStore) recoverLocked(id string, rec *idempotencyRecord, lookup idempotencyLookup) {
-	if resultID := lookup(rec.Kind, rec.Scope, rec.Key); resultID != "" {
+func (s *IdempotencyStore) recoverLocked(id string, rec *idempotencyRecord) {
+	if resultID := s.lookup(rec.Kind, rec.Scope, rec.Key); resultID != "" {
 		rec.State, rec.ResultID = idempotencyLaunched, resultID
 	} else {
 		rec.State = idempotencyIndeterminate
@@ -166,47 +155,81 @@ func (s *IdempotencyStore) persistLocked(id string, rec *idempotencyRecord) erro
 	return syncDir(s.dir)
 }
 
-// begin reserves the key or reports its earlier result. It returns the id of
-// the job or schedule an earlier call with the same arguments created, or
-// fresh=true when the caller now owns the reservation and must call finish or
-// abort.
-func (s *IdempotencyStore) begin(kind idempotencyKind, scope, key, fingerprint string) (resultID string, fresh bool, err error) {
+func (s *IdempotencyStore) begin(ctx context.Context, kind idempotencyKind, scope, key, fingerprint string) (string, bool, error) {
+	return s.beginRequest(ctx, kind, scope, key, fingerprint, nil)
+}
+
+func (s *IdempotencyStore) beginRequest(ctx context.Context, kind idempotencyKind, scope, key, fingerprint string, args map[string]any) (resultID string, fresh bool, err error) {
 	id := idempotencyRecordID(kind, scope, key)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if rec := s.records[id]; rec != nil {
+	timeout := time.NewTimer(idempotencyInflightWait)
+	defer timeout.Stop()
+	for {
+		s.mu.Lock()
+		rec := s.records[id]
+		if rec == nil {
+			now := time.Now()
+			rec = &idempotencyRecord{Format: idempotencyFormat, Kind: kind, Scope: scope, Key: key, Fingerprint: fingerprint, State: idempotencyLaunching, CreatedAt: now, UpdatedAt: now}
+			if err := s.persistLocked(id, rec); err != nil {
+				s.mu.Unlock()
+				return "", false, fmt.Errorf("cannot reserve idempotency_key: %v", err)
+			}
+			s.records[id] = rec
+			s.inflight[id] = make(chan struct{})
+			s.mu.Unlock()
+			return "", true, nil
+		}
+		// The 0.7.2 fork used format 2 and bound parent_agent_id. Only
+		// compare using those rules for an existing legacy reservation.
+		if rec.Format == 2 && args != nil && args["completion_target"] == nil && args["resume_job_id"] == nil {
+			if kind == idempotencyRun {
+				fingerprint = fingerprintFields(legacyFields(runFields(args), args))
+			} else {
+				fingerprint = fingerprintFields(legacyFields(scheduleFields(args), args))
+			}
+		}
 		if rec.Fingerprint != fingerprint {
 			suffix := ""
 			if rec.ResultID != "" {
 				suffix = " (" + kind.noun() + " " + rec.ResultID + ")"
 			}
+			s.mu.Unlock()
 			return "", false, fmt.Errorf("idempotency_key %q was already used for %s with different arguments%s; use a new key for a different %s", key, kind, suffix, kind.noun())
 		}
 		switch rec.State {
 		case idempotencyLaunched:
+			s.mu.Unlock()
 			return rec.ResultID, false, nil
 		case idempotencyLaunching:
-			return "", false, fmt.Errorf("a %s call with idempotency_key %q is still in progress; repeat the same call shortly", kind, key)
+			settled := s.inflight[id]
+			s.mu.Unlock()
+			busy := fmt.Errorf("a %s call with idempotency_key %q is still in progress; repeat the same call shortly", kind, key)
+			if settled == nil {
+				return "", false, busy
+			}
+			select {
+			case <-settled:
+				continue
+			case <-ctx.Done():
+				return "", false, busy
+			case <-timeout.C:
+				return "", false, busy
+			}
 		default:
+			s.mu.Unlock()
 			return "", false, fmt.Errorf("the %s call with idempotency_key %q was interrupted by a Supervisor restart before its %s was recorded, so it may or may not have taken effect; inspect jobs, then use a new key", kind, key, kind.noun())
 		}
 	}
-	now := time.Now()
-	rec := &idempotencyRecord{Format: idempotencyFormat, Kind: kind, Scope: scope, Key: key, Fingerprint: fingerprint, State: idempotencyLaunching, CreatedAt: now, UpdatedAt: now}
-	if err := s.persistLocked(id, rec); err != nil {
-		return "", false, fmt.Errorf("cannot reserve idempotency_key: %v", err)
-	}
-	s.records[id] = rec
-	return "", true, nil
 }
 
-// finish records the job or schedule a reserved call created. That record
-// already carries the key, so a failed write here is still recovered at
-// startup.
 func (s *IdempotencyStore) finish(kind idempotencyKind, scope, key, resultID string) {
 	id := idempotencyRecordID(kind, scope, key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.finishLocked(id, kind, key, resultID)
+}
+
+func (s *IdempotencyStore) finishLocked(id string, kind idempotencyKind, key, resultID string) {
+	defer s.settleLocked(id)
 	rec := s.records[id]
 	if rec == nil {
 		return
@@ -217,25 +240,32 @@ func (s *IdempotencyStore) finish(kind idempotencyKind, scope, key, resultID str
 	}
 }
 
-// abort releases a reservation whose call failed before creating anything, so
-// the same key can be used again.
 func (s *IdempotencyStore) abort(kind idempotencyKind, scope, key string) {
 	id := idempotencyRecordID(kind, scope, key)
+	persisted := s.lookup(kind, scope, key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if persisted != "" {
+		s.finishLocked(id, kind, key, persisted)
+		return
+	}
+	defer s.settleLocked(id)
 	delete(s.records, id)
 	if err := os.Remove(filepath.Join(s.dir, id+".json")); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: failed to release idempotency_key %q: %v", key, err)
 	}
 }
 
-// idempotencyScope keys reservations by the access-policy caller, so one
-// token can neither replay nor probe another token's keys. Without a policy
-// every caller is anonymous and shares one scope; clients should then prefix
-// keys with their own identity.
+func (s *IdempotencyStore) settleLocked(id string) {
+	if settled := s.inflight[id]; settled != nil {
+		close(settled)
+		delete(s.inflight, id)
+	}
+}
+
 func idempotencyScope(caller callerIdentity) string {
 	if caller.Name == "" {
-		return "anonymous"
+		return anonymousCaller
 	}
 	return "caller:" + caller.Name
 }
@@ -266,18 +296,19 @@ func idempotencyKeyArg(args map[string]any) (string, error) {
 	return key, nil
 }
 
-// runFingerprint digests the run arguments that decide what a launch does.
-// Linkage (parent_*, root_session_id, secondary parents), provenance labels
-// and runtime-owned fields are left out: a client retrying after its own
-// restart sends new linkage for the same launch.
 func runFingerprint(args map[string]any) string {
+	return fingerprintFields(runFields(args))
+}
+
+func runFields(args map[string]any) map[string]any {
 	session := getStringArg(args, "session_id", "")
 	if session == "" {
 		session = getStringArg(args, "resume", "")
 	}
 	maxCost, _ := maxCostArg(args)
 	tools, _, _ := stringListArg(args, "tools")
-	return fingerprintFields(map[string]any{
+	notify, target, _ := completionArgs(args)
+	return map[string]any{
 		"machine":              strings.TrimSpace(getStringArg(args, "machine", "")),
 		"prompt":               getStringArg(args, "prompt", ""),
 		"model":                strings.TrimSpace(getStringArg(args, "model", "")),
@@ -287,25 +318,29 @@ func runFingerprint(args map[string]any) string {
 		"max_time":             strings.TrimSpace(getStringArg(args, "max_time", "")),
 		"title":                getStringArg(args, "title", ""),
 		"session_id":           strings.TrimSpace(session),
+		"resume_job_id":        strings.TrimSpace(getStringArg(args, "resume_job_id", "")),
 		"continue":             getBoolArg(args, "continue", false),
 		"steerable":            getBoolArg(args, "steerable", false),
 		"fallback":             strings.TrimSpace(getStringArg(args, "fallback", "")),
 		"tools":                tools,
 		"max_cost":             maxCost,
-		"notify_on_completion": getBoolArg(args, "notify_on_completion", false),
-		"parent_agent_id":      getStringArg(args, "parent_agent_id", ""),
 		"options":              args["options"],
-	})
+		"notify_on_completion": notify,
+		"completion_target":    effectiveCompletionTarget(notify, target, getStringArg(args, "parent_agent_id", "")),
+	}
 }
 
-// scheduleFingerprint digests the schedule arguments that decide what is
-// queued, with the same exclusions as runFingerprint.
 func scheduleFingerprint(args map[string]any) string {
+	return fingerprintFields(scheduleFields(args))
+}
+
+func scheduleFields(args map[string]any) map[string]any {
 	prompt := getStringArg(args, "prompt", "")
 	if prompt == "" {
 		prompt = getStringArg(args, "text", "")
 	}
-	return fingerprintFields(map[string]any{
+	notify, target, _ := completionArgs(args)
+	return map[string]any{
 		"job_id":               getJobID(args),
 		"prompt":               prompt,
 		"model":                strings.TrimSpace(getStringArg(args, "model", "")),
@@ -317,9 +352,16 @@ func scheduleFingerprint(args map[string]any) string {
 		"steerable":            getBoolArg(args, "steerable", false),
 		"resume":               getBoolArg(args, "resume", true),
 		"fallback":             strings.TrimSpace(getStringArg(args, "fallback", "")),
-		"notify_on_completion": getBoolArg(args, "notify_on_completion", false),
-		"parent_agent_id":      getStringArg(args, "parent_agent_id", ""),
-	})
+		"notify_on_completion": notify,
+		"completion_target":    effectiveCompletionTarget(notify, target, getStringArg(args, "parent_agent_id", "")),
+	}
+}
+
+func legacyFields(fields, args map[string]any) map[string]any {
+	delete(fields, "resume_job_id")
+	delete(fields, "completion_target")
+	fields["parent_agent_id"] = getStringArg(args, "parent_agent_id", "")
+	return fields
 }
 
 func fingerprintFields(fields map[string]any) string {
