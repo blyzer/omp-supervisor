@@ -78,15 +78,22 @@ func (s *JobStore) armDeadlineLocked(j *Job) {
 
 func (s *JobStore) expireDeadline(j *Job) {
 	j.mu.RLock()
-	remote := j.Machine != "" && j.Machine != localMachineName()
+	message := j.deadlineMessageLocked()
 	j.mu.RUnlock()
-	message := "Agent deadline exceeded"
-	if remote {
-		message = "Remote agent deadline exceeded"
-	}
 	s.stopRunning(j, deadlineExpired, message, false, func() bool {
-		return !j.Deadline.IsZero() && !time.Now().Before(j.Deadline)
+		return j.deadlinePassedLocked(time.Now())
 	})
+}
+
+func (j *Job) deadlinePassedLocked(now time.Time) bool {
+	return !j.Deadline.IsZero() && !now.Before(j.Deadline)
+}
+
+func (j *Job) deadlineMessageLocked() string {
+	if j.Machine != "" && j.Machine != localMachineName() {
+		return "Remote agent deadline exceeded"
+	}
+	return "Agent deadline exceeded"
 }
 
 func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceReport bool, due func() bool) {
@@ -106,6 +113,8 @@ func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceRepo
 		j.reportPinned = replaceReport
 	}
 	j.deadlineMessage = message
+
+	j.endQuotaWaitLocked()
 	pid, child, cancelFn, logPath, steerable := j.PID, j.rpc, j.cancelFn, j.LogPath, j.Steerable
 	monitored := j.monitorDone != nil
 	backend := j.Backend != ""
@@ -154,7 +163,7 @@ func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceRepo
 	}
 	j.refreshSessionMetadata()
 	s.save(j)
-	notifyCompletionWebhooks(j)
+	armCompletionNotification(j)
 	if globalSchedules != nil || globalCrons != nil {
 		globalSchedules.onJobTerminal(j.ID)
 	}

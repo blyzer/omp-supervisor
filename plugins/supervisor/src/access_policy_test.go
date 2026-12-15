@@ -225,7 +225,7 @@ func TestOpsPolicyHidesAndRefusesTools(t *testing.T) {
 	writePolicy(t, policyCallers)
 	ts := policyServer(t)
 
-	if got := strings.Join(listedTools(t, ts, "tok-ro"), ","); got != "machines,result,run,status" {
+	if got := strings.Join(listedTools(t, ts, "tok-ro"), ","); got != "capabilities,machines,result,run,status" {
 		t.Fatalf("ro lists %s", got)
 	}
 	if refused := callAs(t, ts, "tok-ro", "cancel", map[string]any{"job_id": "sub_x"}); !strings.Contains(errText(refused), "caller ro may not use cancel") {

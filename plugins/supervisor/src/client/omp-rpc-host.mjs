@@ -172,7 +172,7 @@ async function sessionConversation(input, home = os.homedir()) {
   return { type: "session", found: true, session, messages };
 }
 function childEnv(env = process.env) {
-  return { ...env, OMP_MODEL_POLICY: "enforce" };
+  return { ...env, OMP_MODEL_POLICY: "enforce", OMP_SUPERVISOR_CHILD: "1" };
 }
 async function runHost() {
   const home = os.homedir();

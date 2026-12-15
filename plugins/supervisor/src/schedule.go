@@ -33,6 +33,7 @@ type Schedule struct {
 	Resume             bool          `json:"resume"`
 	ParentAgentID      string        `json:"parent_agent_id,omitempty"`
 	NotifyOnCompletion bool          `json:"notify_on_completion,omitempty"`
+	CompletionTarget   string        `json:"completion_target,omitempty"`
 	Status             string        `json:"status"`
 	ChildJobID         string        `json:"child_job_id"`
 	Error              string        `json:"error"`
@@ -99,9 +100,19 @@ func (s *ScheduleStore) saveLocked(sch *Schedule) {
 		log.Printf("Warning: failed to marshal schedule %s: %v", sch.ID, err)
 		return
 	}
+
 	path := filepath.Join(s.dir, sch.ID+".json")
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, data, 0644); err != nil {
 		log.Printf("Warning: failed to save schedule %s: %v", path, err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		log.Printf("Warning: failed to save schedule %s: %v", path, err)
+		return
+	}
+	if err := syncDir(s.dir); err != nil {
+		log.Printf("Warning: failed to sync schedules dir %s: %v", s.dir, err)
 	}
 }
 
@@ -136,12 +147,17 @@ func (s *ScheduleStore) pendingFor(jobID string) []*Schedule {
 	return out
 }
 
-func (s *ScheduleStore) claimPending(jobID string) []*Schedule {
+func (s *ScheduleStore) claimPending(jobID string, canceled bool) []*Schedule {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*Schedule
 	for _, sch := range s.items {
 		if sch.TargetJobID == jobID && sch.Status == "pending" {
+			if canceled {
+				sch.Status = "canceled"
+				s.saveLocked(sch)
+				continue
+			}
 			sch.Status = "starting"
 			s.saveLocked(sch)
 			out = append(out, sch)
@@ -193,8 +209,29 @@ func (s *ScheduleStore) onJobTerminal(jobID string) {
 	if s == nil {
 		return
 	}
-	for _, sch := range s.claimPending(jobID) {
-		child, err := startJob(sch.spec())
+	target := globalStore.get(jobID)
+	if target == nil {
+		for _, sch := range s.claimPending(jobID, false) {
+			s.markFired(sch, "", fmt.Errorf("target job %s no longer exists", jobID))
+		}
+		return
+	}
+	target.mu.RLock()
+	canceled := target.Status == "canceled"
+	policy := target.Status == "error" && target.TerminationReason == providerPolicyReason
+	target.mu.RUnlock()
+	for _, sch := range s.claimPending(jobID, canceled) {
+
+		if sch.Resume && policy {
+			s.markFired(sch, "", fmt.Errorf("job %s ended on a provider policy refusal; resuming its session would resend the refused prompt, so the follow-up did not start", jobID))
+			continue
+		}
+		spec := sch.spec()
+		if sch.Resume && spec.SessionID == "" {
+			s.markFired(sch, "", fmt.Errorf("job %s has no resumable session", jobID))
+			continue
+		}
+		child, err := startJob(spec)
 		if err != nil {
 			log.Printf("schedule %s failed to start after job %s: %v", sch.ID, jobID, err)
 			s.markFired(sch, "", err)
@@ -217,17 +254,13 @@ func (s *ScheduleStore) reconcile() {
 
 	for jobID := range targets {
 		target := globalStore.get(jobID)
-		if target == nil {
-			for _, sch := range s.claimPending(jobID) {
-				s.markFired(sch, "", fmt.Errorf("target job %s no longer exists", jobID))
+		if target != nil {
+			target.mu.RLock()
+			live := target.Status == "running" && target.aliveLocked()
+			target.mu.RUnlock()
+			if live {
+				continue
 			}
-			continue
-		}
-		target.mu.RLock()
-		live := target.Status == "running" && target.aliveLocked()
-		target.mu.RUnlock()
-		if live {
-			continue
 		}
 		s.onJobTerminal(jobID)
 	}
@@ -257,6 +290,7 @@ func (sch *Schedule) spec() jobSpec {
 		Fallback:           sch.Fallback,
 		ParentAgentID:      sch.ParentAgentID,
 		NotifyOnCompletion: sch.NotifyOnCompletion,
+		CompletionTarget:   sch.CompletionTarget,
 		Caller:             callerIdentity{Name: sch.Caller},
 		CallerModels:       sch.CallerModels,
 		Tools:              append([]string(nil), sch.Tools...),
@@ -284,37 +318,41 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	callerModels, err := callerModelPolicyArg(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	notify, completionTarget, err := completionArgs(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	idempotencyKey, err := idempotencyKeyArg(args)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	caller := callerFrom(ctx)
 	idempotencyScopeID := ""
 	reserved := false
 	if idempotencyKey != "" {
 		if globalIdempotency == nil {
 			return mcp.NewToolResultError("idempotency_key is unavailable: the idempotency store did not start"), nil
 		}
-		idempotencyScopeID = idempotencyScope(callerFrom(ctx))
-		scheduleID, fresh, err := globalIdempotency.begin(idempotencySchedule, idempotencyScopeID, idempotencyKey, scheduleFingerprint(args))
+		idempotencyScopeID = idempotencyScope(caller)
+		scheduleID, fresh, err := globalIdempotency.beginRequest(ctx, idempotencySchedule, idempotencyScopeID, idempotencyKey, scheduleFingerprint(args), args)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if !fresh {
-			stored := globalSchedules.get(scheduleID)
-			if stored == nil {
-				return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q created schedule %s, which is no longer retained", idempotencyKey, scheduleID)), nil
-			}
-			return scheduleReceipt(stored, currentJobStatus(stored.TargetJobID), true)
+			return replaySchedule(scheduleID, idempotencyKey, caller, callerModels)
 		}
 		reserved = true
-		// Any return before the schedule is stored releases the key.
+
 		defer func() {
 			if reserved {
 				globalIdempotency.abort(idempotencySchedule, idempotencyScopeID, idempotencyKey)
 			}
 		}()
 	}
-
 	targetID := getJobID(args)
 	if targetID == "" {
 		return mcp.NewToolResultError("job_id is required (the job to wait for)"), nil
@@ -332,14 +370,11 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		return mcp.NewToolResultError(fmt.Sprintf("job %q not found", targetID)), nil
 	}
 	parentAgentID := getStringArg(args, "parent_agent_id", "")
-	notifyOnCompletion := getBoolArg(args, "notify_on_completion", false)
-	if err := validateCompletionNotification(notifyOnCompletion, parentAgentID, callerFrom(ctx)); err != nil {
+	if err := validateCompletionNotification(notify, effectiveCompletionTarget(notify, completionTarget, parentAgentID), caller); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	target.mu.RLock()
-	targetStatus := target.Status
-	targetAlive := target.aliveLocked()
 	targetCWD := target.CWD
 
 	targetModel := target.ModelRequested
@@ -365,10 +400,6 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	if model == "" {
 		model = defaultModelSelector
 	}
-	callerModels, err := callerModelPolicyArg(args)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
 	title := getStringArg(args, "title", "")
 	if title == "" {
 		title = extractTitle(prompt)
@@ -389,10 +420,11 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		Steerable:          source != nil || getBoolArg(args, "steerable", false),
 		Resume:             getBoolArg(args, "resume", true),
 		ParentAgentID:      parentAgentID,
-		NotifyOnCompletion: notifyOnCompletion,
+		NotifyOnCompletion: notify,
+		CompletionTarget:   completionTarget,
 		Status:             "pending",
 		CreatedAt:          time.Now(),
-		Caller:             callerFrom(ctx).Name,
+		Caller:             caller.Name,
 		CallerModels:       callerModels,
 		Tools:              targetTools,
 		MaxCost:            targetMaxCost,
@@ -408,6 +440,10 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 		globalIdempotency.finish(idempotencySchedule, idempotencyScopeID, idempotencyKey, sch.ID)
 	}
 
+	target.mu.RLock()
+	targetStatus := target.Status
+	targetAlive := target.aliveLocked()
+	target.mu.RUnlock()
 	if targetStatus != "running" || !targetAlive {
 		globalSchedules.onJobTerminal(targetID)
 	}
@@ -419,7 +455,22 @@ func handleSchedule(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return scheduleReceipt(stored, targetStatus, false)
 }
 
-// currentJobStatus is a job's status now, or "" when it is no longer retained.
+func replaySchedule(scheduleID, key string, caller callerIdentity, callerModels *callerModelPolicy) (*mcp.CallToolResult, error) {
+	stored := globalSchedules.get(scheduleID)
+	if stored == nil {
+		return mcp.NewToolResultError(fmt.Sprintf("idempotency_key %q created schedule %s, which is no longer retained", key, scheduleID)), nil
+	}
+	spec := stored.spec()
+	spec.Caller, spec.CallerModels = caller, callerModels
+	if err := preflightLaunch(spec); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := spec.checkCompletion(); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return scheduleReceipt(stored, currentJobStatus(stored.TargetJobID), true)
+}
+
 func currentJobStatus(jobID string) string {
 	job := globalStore.get(jobID)
 	if job == nil {
@@ -430,15 +481,11 @@ func currentJobStatus(jobID string) string {
 	return job.Status
 }
 
-// scheduleReceipt is schedule's result for a new schedule, or for the earlier
-// schedule an idempotency_key replay returns (replay=true; status and
-// child_job_id are current).
 func scheduleReceipt(stored *Schedule, targetStatus string, replay bool) (*mcp.CallToolResult, error) {
-	targetID := stored.TargetJobID
 	preview, trunc := headCut(stored.Prompt, promptPreviewMaxChars)
 	resp := map[string]any{
 		"schedule_id":    stored.ID,
-		"target_job_id":  targetID,
+		"target_job_id":  stored.TargetJobID,
 		"target_status":  targetStatus,
 		"status":         stored.Status,
 		"prompt_preview": preview,

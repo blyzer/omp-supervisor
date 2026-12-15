@@ -993,3 +993,136 @@ func reportOf(j *Job) string {
 	defer j.mu.RUnlock()
 	return j.Report
 }
+
+func TestAutoRetryWaitReachesCaptureAndClears(t *testing.T) {
+	tempDir := newTestStores(t)
+
+	childStdin, supervisorWrites := io.Pipe()
+	supervisorReads, childStdout := io.Pipe()
+	fake := newFakeRPCChild(childStdin, childStdout)
+	defer childStdout.Close()
+	defer childStdin.Close()
+
+	logPath := filepath.Join(tempDir, "sub_retry.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatalf("create log: %v", err)
+	}
+	defer logFile.Close()
+
+	job := &Job{
+		ID:        "sub_retry_wait",
+		PID:       os.Getpid(),
+		Status:    "running",
+		Steerable: true,
+		StartTime: time.Now(),
+		CWD:       tempDir,
+		LogPath:   logPath,
+	}
+	job.rpc = startRPCChild(globalStore, job, supervisorWrites, supervisorReads, logFile, "do work")
+	globalStore.add(job)
+
+	fake.emit(map[string]any{"type": "ready", "protocolVersion": 1})
+	fake.waitForCommand(t, "prompt")
+
+	fake.emit(map[string]any{
+		"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
+		"delayMs": 60000, "errorMessage": "rate limited until reset",
+	})
+
+	waitForRetry := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			job.mu.RLock()
+			got := 0
+			if job.Retry != nil {
+				got = job.Retry.Attempt
+			}
+			job.mu.RUnlock()
+			if got == want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("retry active never became %v", want)
+	}
+	waitForRetry(1)
+
+	job.mu.RLock()
+	startedAt := job.Retry.StartedAtMs
+	job.mu.RUnlock()
+	if startedAt <= 0 {
+		t.Fatalf("startedAtMs was not stamped at announce: %d", startedAt)
+	}
+
+	_, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
+	state, ok := status["retry_state"].(map[string]any)
+	if !ok {
+		t.Fatalf("status has no retry_state: %v", status)
+	}
+	if state["attempt"] != float64(1) || state["maxAttempts"] != float64(3) || state["delayMs"] != float64(60000) {
+		t.Fatalf("retry_state = %v", state)
+	}
+	if state["startedAtMs"] != float64(startedAt) || state["errorMessage"] != "rate limited until reset" {
+		t.Fatalf("retry_state = %v", state)
+	}
+
+	_, page := callTool(t, handleEvents, map[string]any{"job_id": job.ID})
+	found := false
+	for _, item := range page["events"].([]any) {
+		event, _ := item.(map[string]any)["event"].(map[string]any)
+		if event["type"] == "auto_retry_start" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("auto_retry_start did not reach the event capture: %v", page["events"])
+	}
+	pageState, ok := page["retry_state"].(map[string]any)
+	if !ok {
+		t.Fatalf("events response has no retry_state: %v", page)
+	}
+	if pageState["startedAtMs"] != float64(startedAt) {
+		t.Fatalf("retry_state.startedAtMs moved between polls: %v", pageState)
+	}
+
+	fake.emit(map[string]any{
+		"type": "auto_retry_start", "attempt": 2, "maxAttempts": 3,
+		"delayMs": 30000, "errorMessage": "still limited",
+	})
+	waitForRetry(2)
+	if !job.rpc.retryWaiting() || job.rpc.sinceActivity() >= 0 {
+		t.Fatal("an announced retry must not count as an idle worker")
+	}
+	fake.emit(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+	waitForRetry(0)
+
+	fake.emit(map[string]any{
+		"type": "auto_retry_start", "attempt": 3, "maxAttempts": 3,
+		"delayMs": 1000, "errorMessage": "limited",
+	})
+	waitForRetry(3)
+	fake.emit(map[string]any{"type": "auto_retry_end", "success": false, "attempt": 3, "finalError": "still limited", "retryErrors": []any{}})
+	waitForRetry(0)
+
+	_, page = callTool(t, handleEvents, map[string]any{"job_id": job.ID})
+	if v, ok := page["retry_state"]; !ok || v != nil {
+		t.Fatalf("cleared retry_state must be explicit null, got %v (present=%v)", v, ok)
+	}
+	_, status = callTool(t, handleStatus, map[string]any{"job_id": job.ID})
+	if v, ok := status["retry_state"]; !ok || v != nil {
+		t.Fatalf("cleared status retry_state must be explicit null, got %v (present=%v)", v, ok)
+	}
+	fake.emit(map[string]any{
+		"type":       "agent_end",
+		"isTerminal": true,
+		"messages":   []map[string]any{{"role": "assistant", "content": "recovered"}},
+	})
+	select {
+	case <-fake.stdinEOF:
+	case <-time.After(5 * time.Second):
+		t.Fatal("job did not settle after the retry ended")
+	}
+	waitForJobDone(t, job, 3*time.Second)
+}

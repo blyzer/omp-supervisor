@@ -94,6 +94,44 @@ func TestSteerToFinishedJobContinuesSession(t *testing.T) {
 	}
 }
 
+func TestOwnedResumeRetainsLaunchContractAndReparentsOnce(t *testing.T) {
+	isolateMachines(t)
+	dir := newTestStores(t)
+	fakeOmp(t, dir, "0")
+	orig := seedTerminalJob("sub_owned", "saved-session", false)
+	orig.CWD = dir
+	orig.RootSessionID = "root"
+	orig.FallbackPolicy = "none"
+	orig.Tools = []string{"read"}
+	orig.MaxCost = "0.25"
+	orig.ModelResolved = "provider/different"
+	args := map[string]any{
+		"resume_job_id": orig.ID, "session_id": orig.SessionID, "machine": orig.Machine,
+		"model": orig.ModelResolved, "thinking": "low", "prompt": "review the result",
+		"parent_tool_call_id": "next-call", "parent_session_id": "next-parent", "root_session_id": "wrong",
+	}
+	if res, _ := callTool(t, handleRun, args); !res.IsError {
+		t.Fatal("foreign parent continued the job")
+	}
+	args["root_session_id"] = "root"
+	res, receipt := callTool(t, handleRun, args)
+	if res.IsError {
+		t.Fatalf("resume failed: %v", receipt)
+	}
+	child := globalStore.get(receipt["job_id"].(string))
+	<-child.monitorDone
+	if child.CWD != dir || child.SessionID != orig.SessionID || child.ModelRequested != "@task" ||
+		child.ThinkingRequested != "high" || child.FallbackPolicy != "none" || child.MaxTime != orig.MaxTime ||
+		child.MaxCost != "0.25" || strings.Join(child.Tools, ",") != "read" ||
+		child.ParentToolCallID != "next-call" || child.ParentSessionID != "next-parent" ||
+		child.ContinuedFromJobID != orig.ID || orig.ContinuedByJobID != child.ID {
+		t.Fatalf("resume lost launch constraints or ownership: %+v", receipt)
+	}
+	if res, _ := callTool(t, handleRun, args); !res.IsError {
+		t.Fatal("duplicate resume of a superseded job")
+	}
+}
+
 func TestContinuationWalksForwardToChainTail(t *testing.T) {
 	isolateMachines(t)
 	tempDir := newTestStores(t)

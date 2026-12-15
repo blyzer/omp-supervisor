@@ -57,6 +57,30 @@ test("invalid agent source is not delivered as a human prompt", async()=>{
  expect(acks).toEqual([{delivery_id:"bad1",status:"error",result:"",error:"Invalid agent message source"}]);
  await hooks.get("session_shutdown")();
 });
+test("a completion notice redelivered under a new delivery id reaches the session once", async()=>{
+ process.env.SUPERVISOR_URL="http://127.0.0.1:18200";process.env.SUPERVISOR_TOKEN="test-enrollment";
+ const hooks=new Map(), timers=new Map(), custom=[], acks=[];let next=0;
+ const notice=id=>({id,event_id:"sub_done:completion:1",text:"job sub_done finished",mode:"aside",from:"supervisor/sub_done",source:{kind:"agent",from:"supervisor/sub_done",route:"supervisor"}});
+ globalThis.fetch=async(url,opts)=>{
+  const p=new URL(url).pathname;
+  if(p.endsWith("/register"))return Response.json({agent_id:"agt_test",agent_token:"test-session"});
+  if(p.endsWith("/inbox"))return Response.json({deliveries:[notice("d1"),notice("d2")]});
+  if(p.endsWith("/ack"))acks.push(JSON.parse(opts.body));
+  return Response.json({ok:true});
+ };
+ const pi={on:(event,fn)=>hooks.set(event,fn),registerCommand(){},registerTool(){},typebox:{Type:new Proxy({},{get:()=>(...args)=>({args})})},sendUserMessage(){},sendMessage:(message,options)=>custom.push({message,options}),sendIrc(){},getSessionName:()=>"smoke"};
+ const ctx={hasUI:true,cwd:"/test",sessionManager:{getSessionId:()=>"test-session"},ui:{notify(){}},isIdle:()=>true,
+  setTimeout:(fn)=>{let id=++next;timers.set(id,{fn,interval:false});return id;},
+  setInterval:(fn)=>{let id=++next;timers.set(id,{fn,interval:true});return id;},clearTimer:id=>timers.delete(id)};
+ supervisorAgent(pi);await hooks.get("session_start")({},ctx);
+ const poll=async()=>{const [id,t]=[...timers].find(([_,entry])=>!entry.interval);timers.delete(id);await t.fn();};
+ await poll();await poll();
+ expect(custom).toHaveLength(1);
+ expect(custom[0].message.details.id).toBe("d1");
+ expect(new Set(acks.map(ack=>ack.delivery_id))).toEqual(new Set(["d1","d2"]));
+ expect(acks.every(ack=>ack.status==="ok")).toBe(true);
+ await hooks.get("session_shutdown")();
+});
 test("refuses Supervisor deliveries addressed to this session and stamps the sender session on peers", async()=>{
  process.env.SUPERVISOR_URL="http://127.0.0.1:18200";process.env.SUPERVISOR_TOKEN="test-enrollment";
  const hooks=new Map(), timers=new Map();let next=0;

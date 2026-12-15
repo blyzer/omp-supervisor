@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
-export const version = "0.7.2";
+export const version = "0.10.0";
 export function binarySource(env: NodeJS.ProcessEnv, asset: string, binDir: string) {
     const configured = env.SUPERVISOR_BINARY?.trim();
     if (configured) {

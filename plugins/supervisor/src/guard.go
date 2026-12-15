@@ -33,9 +33,10 @@ func planFallback(rawModel, modelName, thinking, fallback string) (fallbackPlan,
 	case fallbackChain:
 		return fallbackPlan{Policy: fallbackChain}, nil
 	case fallbackNone:
+
 		plan := fallbackPlan{
 			Policy:  fallbackNone,
-			Overlay: map[string]any{"retry": map[string]any{"modelFallback": false, "usageAwareFallback": false}},
+			Overlay: map[string]any{"retry": map[string]any{"modelFallback": false, "usageAwareFallback": false, "rateLimitWalksChain": false}},
 		}
 		if concrete {
 			plan.Allowed = []string{modelBase(modelName)}

@@ -249,6 +249,40 @@ func TestCronSkipPolicyRecordsMissedRun(t *testing.T) {
 	}
 }
 
+func TestCronQuotaPauseYieldsSlotWithoutOverlapping(t *testing.T) {
+	h := newCronHarness(t)
+	globalCrons.maxConcurrent = 1
+	first := h.create(map[string]any{"name": "first", "prompt": "one", "schedule": "every 2m"})
+	h.now = h.now.Add(2 * time.Minute)
+	globalCrons.tick()
+	job := globalStore.get(h.cron(first).ActiveJobID)
+	job.mu.Lock()
+	job.Steerable = true
+	paused := job.pauseForQuotaLocked(h.now.Add(time.Minute), "rate limit", h.now)
+	job.mu.Unlock()
+	if !paused {
+		t.Fatal("expected a pending quota recovery")
+	}
+	second := h.create(map[string]any{"name": "second", "prompt": "two", "schedule": "every 2m"})
+	h.now = h.now.Add(2 * time.Minute)
+	globalCrons.tick()
+	if h.startedCount() != 2 || h.cron(first).ActiveJobID != job.ID || h.cron(second).ActiveJobID == "" {
+		t.Fatal("paused run should yield its slot to the other cron without starting a second copy")
+	}
+	if _, ok := globalCrons.reserveQuotaSlot(job.ID); ok {
+		t.Fatal("recovery exceeded the concurrent run limit")
+	}
+	h.finish(h.cron(second).ActiveJobID, "done", "")
+	release, ok := globalCrons.reserveQuotaSlot(job.ID)
+	if !ok || release == nil {
+		t.Fatal("recovery could not reclaim the available slot")
+	}
+	defer release()
+	if n := globalCrons.activeCountLocked(); n != 1 {
+		t.Fatalf("admitted quota continuation occupied %d slots", n)
+	}
+}
+
 func TestCronNeverOverlapsAndRetriesWithBackoff(t *testing.T) {
 	h := newCronHarness(t)
 	out := filepath.Join(h.dir, "fail.md")

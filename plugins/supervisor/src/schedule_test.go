@@ -237,6 +237,42 @@ func TestScheduleFiresOnceAndCanBeCanceled(t *testing.T) {
 	}
 }
 
+func TestScheduleDoesNotReviveCanceledTarget(t *testing.T) {
+	dir := newTestStores(t)
+	fakeOmp(t, dir, "0")
+	target := &Job{ID: "sub_target", Status: "running", PID: os.Getpid(), SessionID: "saved-session", CWD: dir}
+	globalStore.add(target)
+	_, receipt := callTool(t, handleSchedule, map[string]any{"job_id": target.ID, "prompt": "continue"})
+	id := receipt["schedule_id"].(string)
+	target.mu.Lock()
+	target.Status = "canceled"
+	target.mu.Unlock()
+	reloaded, err := newScheduleStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.reconcile()
+	reloaded.onJobTerminal(target.ID)
+	saved, err := newScheduleStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := saved.get(id); got.Status != "canceled" || got.ChildJobID != "" {
+		t.Fatalf("canceling the target must cancel the pending follow-up durably: %+v", got)
+	}
+}
+
+func TestScheduleDoesNotStartFreshWhenResumeSessionMissing(t *testing.T) {
+	dir := newTestStores(t)
+	fakeOmp(t, dir, "0")
+	target := &Job{ID: "sub_nosession", Status: "error", CWD: dir}
+	globalStore.add(target)
+	_, receipt := callTool(t, handleSchedule, map[string]any{"job_id": target.ID, "prompt": "continue"})
+	if receipt["status"] != "failed" || receipt["child_job_id"] != nil || !strings.Contains(receipt["error"].(string), "no resumable session") {
+		t.Fatalf("missing session must fail the follow-up, not start new work: %v", receipt)
+	}
+}
+
 func TestScheduleRequiresJobAndPrompt(t *testing.T) {
 	newTestStores(t)
 

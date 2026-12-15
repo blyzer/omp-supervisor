@@ -72,6 +72,8 @@ type CronRun struct {
 	Report       string          `json:"report,omitempty"`
 	ReportFile   string          `json:"report_file,omitempty"`
 	Deliveries   []DeliveryState `json:"deliveries,omitempty"`
+
+	TerminationReason string `json:"termination_reason,omitempty"`
 }
 
 type Cron struct {
@@ -108,6 +110,9 @@ type Cron struct {
 
 	Caller       string             `json:"caller,omitempty"`
 	CallerModels *callerModelPolicy `json:"caller_model_policy,omitempty"`
+
+	quotaQueued   bool
+	quotaAdmitted bool
 }
 
 type CronStore struct {
@@ -214,10 +219,22 @@ func (s *CronStore) tick() {
 			s.finalizeLocked(c, now)
 		}
 	}
+
+	var ready []*Job
+	for _, id := range ids {
+		c := s.items[id]
+		if c.quotaQueued && s.activeCountLocked() < s.maxConcurrent {
+			c.quotaQueued, c.quotaAdmitted = false, true
+			ready = append(ready, globalStore.get(c.ActiveJobID))
+		}
+	}
 	for _, id := range ids {
 		s.maybeStartLocked(s.items[id], now)
 	}
 	s.mu.Unlock()
+	for _, job := range ready {
+		go globalStore.resumeAfterQuota(job)
+	}
 	s.drainDeliveries()
 }
 
@@ -228,17 +245,49 @@ func cronJobFinished(jobID string) bool {
 	}
 	job.mu.RLock()
 	defer job.mu.RUnlock()
-	return job.Status != "running" || (job.Backend == "" && job.PID > 0 && !isProcessAlive(job.PID))
+	return job.Status != "running" || (job.Backend == "" && !job.quotaPausedLocked() && job.PID > 0 && !isProcessAlive(job.PID))
 }
 
 func (s *CronStore) activeCountLocked() int {
 	n := 0
 	for _, c := range s.items {
-		if c.ActiveJobID != "" {
-			n++
+		if c.ActiveJobID == "" {
+			continue
 		}
+		if job := globalStore.get(c.ActiveJobID); job != nil && !c.quotaAdmitted {
+			job.mu.RLock()
+			paused := job.quotaPausedLocked()
+			job.mu.RUnlock()
+			if paused {
+				continue
+			}
+		}
+		n++
 	}
 	return n
+}
+
+func (s *CronStore) reserveQuotaSlot(id string) (release func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.items {
+		if c.ActiveJobID != id {
+			continue
+		}
+		if !c.quotaAdmitted && s.activeCountLocked() >= s.maxConcurrent {
+			c.quotaQueued = true
+			return nil, false
+		}
+		c.quotaQueued, c.quotaAdmitted = false, true
+		return func() {
+			s.mu.Lock()
+			if c.ActiveJobID == id {
+				c.quotaAdmitted = false
+			}
+			s.mu.Unlock()
+		}, true
+	}
+	return nil, true
 }
 
 func (s *CronStore) dueLocked(c *Cron, now time.Time) (string, time.Time) {
@@ -406,6 +455,7 @@ func isSilentReport(report string) bool {
 func (s *CronStore) finalizeLocked(c *Cron, now time.Time) {
 	jobID := c.ActiveJobID
 	c.ActiveJobID = ""
+	c.quotaQueued, c.quotaAdmitted = false, false
 	run := c.runForJob(jobID)
 	if run == nil {
 		c.appendRunLocked(CronRun{JobID: jobID, Trigger: "schedule", Status: "running"})
@@ -417,7 +467,7 @@ func (s *CronStore) finalizeLocked(c *Cron, now time.Time) {
 		run.Status, run.Error = "error", "job record no longer exists"
 	} else {
 		job.mu.RLock()
-		status, exitCode := job.Status, job.ExitCode
+		status, exitCode, termination := job.Status, job.ExitCode, job.TerminationReason
 		report, run.SessionID = job.Report, job.SessionID
 		if !job.EndTime.IsZero() {
 			run.EndedAt = job.EndTime
@@ -435,7 +485,10 @@ func (s *CronStore) finalizeLocked(c *Cron, now time.Time) {
 			run.Status, run.Error = "error", "job process vanished"
 		default:
 			run.Status = "error"
-			if exitCode == 3 {
+			if status == "error" && termination == providerPolicyReason {
+				run.TerminationReason = termination
+				run.Error = "provider policy refusal: the provider refused the prompt under its usage policy; the run is not retried"
+			} else if exitCode == 3 {
 				run.Error = "stopped at its max_cost budget (exit 3)"
 			} else {
 				run.Error = fmt.Sprintf("job ended with status %s (exit %d)", status, exitCode)
@@ -458,7 +511,8 @@ func (s *CronStore) afterRunLocked(c *Cron, run *CronRun, now time.Time) {
 	deliver := false
 	switch run.Status {
 	case "error", "start_failed":
-		if run.Attempt <= c.Retries {
+
+		if run.Attempt <= c.Retries && run.TerminationReason != providerPolicyReason {
 			c.RetryAttempt = run.Attempt
 			backoff := cronRetryBase
 			for i := 1; i < run.Attempt; i++ {

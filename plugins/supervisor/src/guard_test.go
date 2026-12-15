@@ -77,8 +77,11 @@ func TestConcreteModelJobStopsOnFallbackModel(t *testing.T) {
 		t.Fatalf("child got no --config overlay: %q", data)
 	}
 	retry, _ := overlay["retry"].(map[string]any)
-	if retry["modelFallback"] != false || retry["usageAwareFallback"] != false {
+	if retry["modelFallback"] != false || retry["usageAwareFallback"] != false || retry["rateLimitWalksChain"] != false {
 		t.Fatalf("overlay = %v", overlay)
+	}
+	if _, waitSet := retry["waitForUsageReset"]; waitSet {
+		t.Fatalf("none must not pin waitForUsageReset: %v", overlay)
 	}
 	_, status := callTool(t, handleStatus, map[string]any{"job_id": job.ID})
 	if status["status"] != "error" || status["termination_reason"] != "model_guard" {
@@ -191,11 +194,14 @@ func TestPlanFallbackRoleNoneAndChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry := none.Overlay["retry"].(map[string]any)
-	if retry["modelFallback"] != false || retry["usageAwareFallback"] != false {
+	if retry["modelFallback"] != false || retry["usageAwareFallback"] != false || retry["rateLimitWalksChain"] != false {
 		t.Fatalf("overlay = %v", none.Overlay)
 	}
 	if _, hasChains := retry["fallbackChains"]; hasChains {
 		t.Fatalf("none must not write chains: %v", none.Overlay)
+	}
+	if _, waitSet := retry["waitForUsageReset"]; waitSet {
+		t.Fatalf("none must not pin waitForUsageReset: %v", none.Overlay)
 	}
 	if none.Allowed != nil {
 		t.Fatalf("role none armed the model guard: %v", none.Allowed)

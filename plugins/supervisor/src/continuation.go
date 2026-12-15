@@ -24,10 +24,10 @@ func continueFinishedJob(jobID, mode, text string, source *PromptSource, caller 
 		}
 		tail.mu.RLock()
 		status := tail.Status
-		pid := tail.PID
+		alive := tail.aliveLocked()
 		next := tail.ContinuedByJobID
 		tail.mu.RUnlock()
-		if status == "running" && !isProcessAlive(pid) {
+		if status == "running" && !alive {
 			status = "error"
 		}
 		if status == "running" {
@@ -47,43 +47,13 @@ func continueFinishedJob(jobID, mode, text string, source *PromptSource, caller 
 		tail.mu.RUnlock()
 		return nil, fmt.Errorf("job %s is %s and has no resumable OMP session (it ended before its session was created); start a fresh run instead", tailID, status)
 	}
-	spec := jobSpec{
-		Machine:            tail.Machine,
-		Prompt:             text,
-		Source:             source,
-		RawModel:           tail.ModelRequested,
-		Thinking:           tail.ThinkingRequested,
-		CWD:                tail.CWD,
-		MaxTime:            tail.MaxTime,
-		Title:              tail.Title,
-		SessionID:          tail.SessionID,
-		Yolo:               tail.Yolo,
-		Steerable:          tail.Steerable,
-		Fallback:           tail.FallbackPolicy,
-		ParentAgentID:      tail.ParentAgentID,
-		NotifyOnCompletion: tail.NotifyOnCompletion,
-
-		Caller:              caller,
-		Tools:               append([]string(nil), tail.Tools...),
-		MaxCost:             tail.MaxCost,
-		InheritedModelRules: append([]modelRule(nil), tail.ModelRules...),
-	}
+	spec := tail.continuationSpecLocked()
 	tail.mu.RUnlock()
-
-	child, err := startJob(spec)
+	spec.Prompt, spec.Source, spec.Caller = text, source, caller
+	child, err := launchContinuation(tail, spec)
 	if err != nil {
-		return nil, fmt.Errorf("continuing job %s failed to launch: %v", tailID, err)
+		return nil, err
 	}
-
-	child.mu.Lock()
-	child.ContinuedFromJobID = tailID
-	child.mu.Unlock()
-	globalStore.save(child)
-
-	tail.mu.Lock()
-	tail.ContinuedByJobID = child.ID
-	tail.mu.Unlock()
-	globalStore.save(tail)
 
 	child.mu.RLock()
 	resp := map[string]any{
@@ -99,8 +69,76 @@ func continueFinishedJob(jobID, mode, text string, source *PromptSource, caller 
 	}
 	child.mu.RUnlock()
 	if tailID != jobID {
-
 		resp["requested_job_id"] = jobID
 	}
 	return resp, nil
+}
+
+func resumeOwnedJob(id string, request jobSpec) (*Job, error) {
+	continuationMu.Lock()
+	defer continuationMu.Unlock()
+	tail := globalStore.get(id)
+	if tail == nil {
+		return nil, fmt.Errorf("job %q not found", id)
+	}
+	tail.mu.RLock()
+	if tail.Backend != "" || tail.SessionID == "" || tail.SessionID != request.SessionID ||
+		tail.Machine != request.Machine || !jobLinkedTo(tail, request.RootSessionID) {
+		tail.mu.RUnlock()
+		return nil, fmt.Errorf("job %s does not match the requested OMP session, machine and parent", id)
+	}
+	if tail.Status == "running" || tail.ContinuedByJobID != "" {
+		tail.mu.RUnlock()
+		return nil, fmt.Errorf("job %s is running or already continued", id)
+	}
+	spec := tail.continuationSpecLocked()
+	tail.mu.RUnlock()
+	spec.Prompt, spec.Source = request.Prompt, request.Source
+	spec.ParentSessionID, spec.RootSessionID = request.ParentSessionID, request.RootSessionID
+	spec.ParentAgentID, spec.ParentToolCallID = request.ParentAgentID, request.ParentToolCallID
+	spec.NotifyOnCompletion, spec.CompletionTarget = request.NotifyOnCompletion, request.CompletionTarget
+	spec.IdempotencyKey, spec.IdempotencyScope = request.IdempotencyKey, request.IdempotencyScope
+	spec.Caller, spec.CallerModels = request.Caller, request.CallerModels
+	return launchContinuation(tail, spec)
+}
+
+func (tail *Job) continuationSpecLocked() jobSpec {
+	return jobSpec{
+		Machine:            tail.Machine,
+		RawModel:           tail.ModelRequested,
+		Thinking:           tail.ThinkingRequested,
+		CWD:                tail.CWD,
+		MaxTime:            tail.MaxTime,
+		Title:              tail.Title,
+		SessionID:          tail.SessionID,
+		Yolo:               tail.Yolo,
+		Steerable:          tail.Steerable,
+		Fallback:           tail.FallbackPolicy,
+		ParentAgentID:      tail.ParentAgentID,
+		NotifyOnCompletion: tail.NotifyOnCompletion,
+		CompletionTarget:   tail.completionTargetLocked(),
+
+		Tools:               append([]string(nil), tail.Tools...),
+		MaxCost:             tail.MaxCost,
+		InheritedModelRules: append([]modelRule(nil), tail.ModelRules...),
+	}
+}
+
+func launchContinuation(tail *Job, spec jobSpec) (*Job, error) {
+	tailID := tail.ID
+	child, err := startJob(spec)
+	if err != nil {
+		return nil, fmt.Errorf("continuing job %s failed to launch: %v", tailID, err)
+	}
+
+	child.mu.Lock()
+	child.ContinuedFromJobID = tailID
+	child.mu.Unlock()
+	globalStore.save(child)
+
+	tail.mu.Lock()
+	tail.ContinuedByJobID = child.ID
+	tail.mu.Unlock()
+	globalStore.save(tail)
+	return child, nil
 }

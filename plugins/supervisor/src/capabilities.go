@@ -41,11 +41,13 @@ func handleCapabilities(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallTo
 	}
 	return jsonToolResult(map[string]any{
 		"protocolVersion": 1, "services": serviceStates(),
-		"implementation": map[string]string{"name": "omp-supervisor", "distribution": "blyzer", "version": "0.7.2"},
+		"implementation": map[string]string{"name": "omp-supervisor", "distribution": "blyzer", "version": "0.10.0"},
 		"launch_options": map[string]string{"max_cost": "omp hosts only", "max_time": "target dependent"},
 		"operations":     operations,
 		"completion": map[string]bool{
-			"notify_on_completion":         !disabledServices["callbacks"],
+			"notify_on_completion":         globalStore != nil && !disabledServices["callbacks"],
+			"completion_target":            globalStore != nil && !disabledServices["callbacks"],
+			"agent_targets":                globalStore != nil && !disabledServices["callbacks"] && globalAgents != nil && rule.allowsOp("prompt", nil),
 			"callback_webhooks_configured": configured,
 		},
 	})

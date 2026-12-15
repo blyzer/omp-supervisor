@@ -54,6 +54,8 @@ type Delivery struct {
 	AckedAt     time.Time     `json:"acked_at,omitempty"`
 	Result      string        `json:"result,omitempty"`
 	Error       string        `json:"error,omitempty"`
+
+	EventID string `json:"event_id,omitempty"`
 }
 
 type Agent struct {
@@ -558,26 +560,42 @@ func (a *Agent) turnState(now time.Time) string {
 }
 
 func (r *AgentRegistry) enqueue(id, text, mode, from string, source *PromptSource) (*Delivery, error) {
+	d, _, err := r.enqueueEvent(id, text, mode, from, source, "")
+	return d, err
+}
+
+func (r *AgentRegistry) enqueueEvent(id, text, mode, from string, source *PromptSource, eventID string) (delivery *Delivery, duplicate bool, err error) {
 	if len(text) > maxDeliveryTextBytes {
-		return nil, fmt.Errorf("text is %d bytes; limit is %d", len(text), maxDeliveryTextBytes)
+		return nil, false, fmt.Errorf("text is %d bytes; limit is %d", len(text), maxDeliveryTextBytes)
 	}
 	r.mu.Lock()
 	ag, ok := r.agents[id]
 	if !ok {
 		r.mu.Unlock()
-		return nil, errUnknownAgent
+		return nil, false, errUnknownAgent
+	}
+	if eventID != "" {
+		for _, list := range [][]*Delivery{ag.Queue, ag.History} {
+			for _, d := range list {
+				if d.EventID == eventID {
+					held := *d
+					r.mu.Unlock()
+					return &held, true, nil
+				}
+			}
+		}
 	}
 	if mode == "ask" && (source == nil || source.Kind != "agent" || !slices.Contains(ag.Capabilities, "ask")) {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("ask requires an agent source and a recipient with SUPERVISOR_ACCEPT_ASKS=1")
+		return nil, false, fmt.Errorf("ask requires an agent source and a recipient with SUPERVISOR_ACCEPT_ASKS=1")
 	}
 	if mode == "aside" && !slices.Contains(ag.Capabilities, "aside") {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("agent %s lacks the aside capability; restart this session with the updated Supervisor bridge before sending aside input", id)
+		return nil, false, fmt.Errorf("agent %s lacks the aside capability; restart this session with the updated Supervisor bridge before sending aside input", id)
 	}
 	if len(ag.Queue) >= maxQueuedDeliveries {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("agent %s already has %d queued prompts", id, len(ag.Queue))
+		return nil, false, fmt.Errorf("agent %s already has %d queued prompts", id, len(ag.Queue))
 	}
 	d := &Delivery{
 		ID:        generateDeliveryID(),
@@ -587,6 +605,7 @@ func (r *AgentRegistry) enqueue(id, text, mode, from string, source *PromptSourc
 		From:      from,
 		Source:    source,
 		CreatedAt: time.Now(),
+		EventID:   eventID,
 	}
 	ag.Queue = append(ag.Queue, d)
 	r.saveLocked(ag)
@@ -599,7 +618,7 @@ func (r *AgentRegistry) enqueue(id, text, mode, from string, source *PromptSourc
 	case notify <- struct{}{}:
 	default:
 	}
-	return &queued, nil
+	return &queued, false, nil
 }
 
 func (r *AgentRegistry) claimQueue(ag *Agent) []*Delivery {
