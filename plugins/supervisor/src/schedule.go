@@ -190,6 +190,9 @@ func (s *ScheduleStore) onJobTerminal(jobID string) {
 	if globalCrons != nil {
 		globalCrons.onJobTerminal(jobID)
 	}
+	if s == nil {
+		return
+	}
 	for _, sch := range s.claimPending(jobID) {
 		child, err := startJob(sch.spec())
 		if err != nil {

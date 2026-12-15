@@ -155,7 +155,7 @@ func (s *JobStore) stopRunning(j *Job, exitCode int, message string, replaceRepo
 	j.refreshSessionMetadata()
 	s.save(j)
 	notifyCompletionWebhooks(j)
-	if globalSchedules != nil {
+	if globalSchedules != nil || globalCrons != nil {
 		globalSchedules.onJobTerminal(j.ID)
 	}
 }

@@ -569,7 +569,7 @@ func (s *JobStore) finishBackendJob(j *Job, schedules *ScheduleStore) {
 	j.mu.Unlock()
 	s.save(j)
 	notifyCompletionWebhooks(j)
-	if schedules != nil {
+	if schedules != nil || globalCrons != nil {
 		schedules.onJobTerminal(j.ID)
 	}
 }
@@ -789,7 +789,7 @@ func cancelBackendJob(ctx context.Context, j *Job) (map[string]any, error) {
 	if wasRunning {
 		appendBackendEvents(logPath, nil, "canceled")
 		notifyCompletionWebhooks(j)
-		if globalSchedules != nil {
+		if globalSchedules != nil || globalCrons != nil {
 			globalSchedules.onJobTerminal(j.ID)
 		}
 	}

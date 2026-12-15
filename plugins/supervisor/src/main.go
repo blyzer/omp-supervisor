@@ -1294,52 +1294,56 @@ func registerTools(s *server.MCPServer) {
 	s.AddTool(mcp.NewTool("steer", steerOptions...), handleSteer)
 	s.AddTool(mcp.NewTool("message", steerOptions...), handleSteer)
 
-	scheduleTool := mcp.NewTool("schedule",
-		mcp.WithDescription("Queue a prompt to run as a new child job once the target job reaches a terminal state (done/error/canceled). Survives supervisor restarts. If the target already finished, steer/message to it instead  -  that continues its session immediately."),
-		mcp.WithString("job_id", mcp.Description("Job ID to wait for (id is accepted as a deprecated alias)")),
-		mcp.WithString("id", mcp.Description("Deprecated alias for job_id")),
-		mcp.WithString("prompt", mcp.Required(), mcp.Description("Prompt for the follow-up job")),
-		sourceOption,
-		mcp.WithString("model", mcp.Description("Model for the follow-up job, checked against the destination machine like run (default: the target job's requested selector, so a role stays a role)")),
-		mcp.WithString("thinking", mcp.Description("Thinking level for the follow-up job (default: the target job's requested level when the model is inherited, else the role or model default)")),
-		mcp.WithString("cwd", mcp.Description("Working directory (default: the target job's cwd)")),
-		mcp.WithBoolean("yolo", mcp.Description("Auto-approve all tool calls in the follow-up job (default: false)")),
-		mcp.WithString("max_time", mcp.Description("Maximum duration for the follow-up job (e.g. 600s, 10m)")),
-		mcp.WithString("title", mcp.Description("Descriptive title for the follow-up job")),
-		mcp.WithBoolean("steerable", mcp.Description("Start the follow-up job in RPC mode so it can be steered (default: false)")),
-		mcp.WithBoolean("resume", mcp.Description("Resume the target job's OMP session so the follow-up keeps its context (default: true)")),
-		mcp.WithString("parent_agent_id", mcp.Description("Originating agent for this follow-up (linkage only; not inherited from the target job)")),
-		mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion callback for the follow-up job to parent_agent_id, the same targets as run (default: false; not inherited)")),
-		mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per follow-up. Repeating schedule with the same key and arguments returns the schedule it created (idempotent_replay: true) instead of queueing another; the same key with different arguments is refused. Scoped to the caller token, separate from run keys, and survives Supervisor restarts.")),
-		fallbackOption,
-		callerModelPolicyOption,
-	)
-	s.AddTool(scheduleTool, handleSchedule)
+	if !disabledServices["schedule"] {
+		scheduleTool := mcp.NewTool("schedule",
+			mcp.WithDescription("Queue a prompt to run as a new child job once the target job reaches a terminal state (done/error/canceled). Survives supervisor restarts. If the target already finished, steer/message to it instead  -  that continues its session immediately."),
+			mcp.WithString("job_id", mcp.Description("Job ID to wait for (id is accepted as a deprecated alias)")),
+			mcp.WithString("id", mcp.Description("Deprecated alias for job_id")),
+			mcp.WithString("prompt", mcp.Required(), mcp.Description("Prompt for the follow-up job")),
+			sourceOption,
+			mcp.WithString("model", mcp.Description("Model for the follow-up job, checked against the destination machine like run (default: the target job's requested selector, so a role stays a role)")),
+			mcp.WithString("thinking", mcp.Description("Thinking level for the follow-up job (default: the target job's requested level when the model is inherited, else the role or model default)")),
+			mcp.WithString("cwd", mcp.Description("Working directory (default: the target job's cwd)")),
+			mcp.WithBoolean("yolo", mcp.Description("Auto-approve all tool calls in the follow-up job (default: false)")),
+			mcp.WithString("max_time", mcp.Description("Maximum duration for the follow-up job (e.g. 600s, 10m)")),
+			mcp.WithString("title", mcp.Description("Descriptive title for the follow-up job")),
+			mcp.WithBoolean("steerable", mcp.Description("Start the follow-up job in RPC mode so it can be steered (default: false)")),
+			mcp.WithBoolean("resume", mcp.Description("Resume the target job's OMP session so the follow-up keeps its context (default: true)")),
+			mcp.WithString("parent_agent_id", mcp.Description("Originating agent for this follow-up (linkage only; not inherited from the target job)")),
+			mcp.WithBoolean("notify_on_completion", mcp.Description("Opt in to one durable completion callback for the follow-up job to parent_agent_id, the same targets as run (default: false; not inherited)")),
+			mcp.WithString("idempotency_key", mcp.Description("Client-chosen key, at most 256 bytes, unique per follow-up. Repeating schedule with the same key and arguments returns the schedule it created (idempotent_replay: true) instead of queueing another; the same key with different arguments is refused. Scoped to the caller token, separate from run keys, and survives Supervisor restarts.")),
+			fallbackOption,
+			callerModelPolicyOption,
+		)
+		s.AddTool(scheduleTool, handleSchedule)
+	}
 
-	cronTool := mcp.NewTool("cron",
-		mcp.WithDescription("Durable scheduled prompts. A cron runs its prompt as an ordinary Supervisor job on a schedule, survives Supervisor restarts, keeps a run history with every report, retries failures with backoff, and delivers results to targets. Actions: create, list, get, update, pause, resume, run (now), delete, history. Schedules: `every 2m`, `cron */15 * * * *` (or @hourly/@daily/@weekly), `at 2026-12-08T09:00:00Z`, `at 14:05`, `in 2h`. Targets (deliver): file[:/abs/path] (append or overwrite), agent:<agent id, session name, sub_ job or grok peer>, webhook:<url> (JSON POST; how a chat gateway plugs in), email:<addresses> (send_email on SUPERVISOR_EMAIL_MCP_URL, direct or via a code-mode gateway), or {type:mcp,url,tool,arguments} with {{title}}/{{text}}/{{report}} templates. Every run is also a job whose result, transcript and session stay reachable by job_id. A report of exactly [SILENT] is recorded but not delivered."),
-		mcp.WithString("action", mcp.Required(), mcp.Description("create, list, get, update, pause, resume, run, delete or history")),
-		mcp.WithString("cron_id", mcp.Description("Cron id (crn_...) or name; required for every action except create and list")),
-		mcp.WithString("name", mcp.Description("create/update: unique display name (default: derived from the prompt)")),
-		mcp.WithString("prompt", mcp.Description("create/update: what each run does; its final message is the report")),
-		mcp.WithString("schedule", mcp.Description("create/update: every <interval>, cron <expr>, @daily, at <time>, in <interval>")),
-		mcp.WithString("tz", mcp.Description("create/update: IANA time zone for cron expressions and wall-clock times (default: the Supervisor's zone)")),
-		mcp.WithString("machine", mcp.Description("create/update: launch target from machines (default: the default target at run time)")),
-		mcp.WithString("model", mcp.Description("create/update: model selector or @role, checked on the destination like run")),
-		mcp.WithString("thinking", mcp.Description("create/update: reasoning effort")),
-		fallbackOption,
-		callerModelPolicyOption,
-		mcp.WithString("cwd", mcp.Description("create/update: working directory (project) for each run")),
-		mcp.WithString("max_time", mcp.Description("create/update: time limit per run (default 30m, max 24h)")),
-		mcp.WithArray("tools", mcp.Description("create/update: allowlist of omp tool names for the run (omp --tools); empty array clears it")),
-		mcp.WithString("max_cost", mcp.Description("create/update: USD budget per run (omp --max-cost)")),
-		mcp.WithBoolean("yolo", mcp.Description("create/update: auto-approve tool calls (default false)")),
-		mcp.WithString("missed", mcp.Description("create/update: what happens to an occurrence missed by more than its grace window (half the period, 2m..2h), e.g. while the Supervisor was down: catch_up runs it once now (default), skip records it and waits for the next one")),
-		mcp.WithNumber("retries", mcp.Description("create/update: retries after a failed run, 0..5 (default 1); backoff 1m, 4m, 16m, then 1h")),
-		mcp.WithArray("deliver", mcp.Description("create/update: delivery targets as shorthand strings or objects; replaces the list")),
-		mcp.WithNumber("limit", mcp.Description("get/history: runs to return, newest first (default 10, max 50)")),
-	)
-	s.AddTool(cronTool, handleCron)
+	if !disabledServices["cron"] {
+		cronTool := mcp.NewTool("cron",
+			mcp.WithDescription("Durable scheduled prompts. A cron runs its prompt as an ordinary Supervisor job on a schedule, survives Supervisor restarts, keeps a run history with every report, retries failures with backoff, and delivers results to targets. Actions: create, list, get, update, pause, resume, run (now), delete, history. Schedules: `every 2m`, `cron */15 * * * *` (or @hourly/@daily/@weekly), `at 2026-12-08T09:00:00Z`, `at 14:05`, `in 2h`. Targets (deliver): file[:/abs/path] (append or overwrite), agent:<agent id, session name, sub_ job or grok peer>, webhook:<url> (JSON POST; how a chat gateway plugs in), email:<addresses> (send_email on SUPERVISOR_EMAIL_MCP_URL, direct or via a code-mode gateway), or {type:mcp,url,tool,arguments} with {{title}}/{{text}}/{{report}} templates. Every run is also a job whose result, transcript and session stay reachable by job_id. A report of exactly [SILENT] is recorded but not delivered."),
+			mcp.WithString("action", mcp.Required(), mcp.Description("create, list, get, update, pause, resume, run, delete or history")),
+			mcp.WithString("cron_id", mcp.Description("Cron id (crn_...) or name; required for every action except create and list")),
+			mcp.WithString("name", mcp.Description("create/update: unique display name (default: derived from the prompt)")),
+			mcp.WithString("prompt", mcp.Description("create/update: what each run does; its final message is the report")),
+			mcp.WithString("schedule", mcp.Description("create/update: every <interval>, cron <expr>, @daily, at <time>, in <interval>")),
+			mcp.WithString("tz", mcp.Description("create/update: IANA time zone for cron expressions and wall-clock times (default: the Supervisor's zone)")),
+			mcp.WithString("machine", mcp.Description("create/update: launch target from machines (default: the default target at run time)")),
+			mcp.WithString("model", mcp.Description("create/update: model selector or @role, checked on the destination like run")),
+			mcp.WithString("thinking", mcp.Description("create/update: reasoning effort")),
+			fallbackOption,
+			callerModelPolicyOption,
+			mcp.WithString("cwd", mcp.Description("create/update: working directory (project) for each run")),
+			mcp.WithString("max_time", mcp.Description("create/update: time limit per run (default 30m, max 24h)")),
+			mcp.WithArray("tools", mcp.Description("create/update: allowlist of omp tool names for the run (omp --tools); empty array clears it")),
+			mcp.WithString("max_cost", mcp.Description("create/update: USD budget per run (omp --max-cost)")),
+			mcp.WithBoolean("yolo", mcp.Description("create/update: auto-approve tool calls (default false)")),
+			mcp.WithString("missed", mcp.Description("create/update: what happens to an occurrence missed by more than its grace window (half the period, 2m..2h), e.g. while the Supervisor was down: catch_up runs it once now (default), skip records it and waits for the next one")),
+			mcp.WithNumber("retries", mcp.Description("create/update: retries after a failed run, 0..5 (default 1); backoff 1m, 4m, 16m, then 1h")),
+			mcp.WithArray("deliver", mcp.Description("create/update: delivery targets as shorthand strings or objects; replaces the list")),
+			mcp.WithNumber("limit", mcp.Description("get/history: runs to return, newest first (default 10, max 50)")),
+		)
+		s.AddTool(cronTool, handleCron)
+	}
 
 	agentsTool := mcp.NewTool("agents",
 		mcp.WithDescription("List live OMP sessions: registered agents from any host plus running steerable children this Supervisor spawned. machine is the execution alias; optional host is client-reported identity. state is busy (mid-turn), idle (waiting for input) or unknown; last_turn_ended_at is when its last turn finished and busy_since when the current one started. Use machines for launch targets. Explicit include_grok adds configured-only webhook peers; these are not running sessions."),
@@ -1818,7 +1822,7 @@ func startJob(spec jobSpec) (*Job, error) {
 		store.save(job)
 		notifyCompletionWebhooks(job)
 
-		if schedules != nil {
+		if schedules != nil || globalCrons != nil {
 			schedules.onJobTerminal(job.ID)
 		}
 	}()
@@ -2194,6 +2198,9 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	args := request.GetArguments()
 
 	if scheduleID := getStringArg(args, "schedule_id", ""); scheduleID != "" {
+		if globalSchedules == nil {
+			return mcp.NewToolResultError("schedule service disabled"), nil
+		}
 		sch, err := globalSchedules.cancel(scheduleID)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
@@ -2295,7 +2302,7 @@ func handleCancel(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	globalStore.save(job)
 	notifyCompletionWebhooks(job)
 
-	if globalSchedules != nil {
+	if globalSchedules != nil || globalCrons != nil {
 		globalSchedules.onJobTerminal(id)
 	}
 
@@ -2334,7 +2341,13 @@ func newHTTPMux(mcpHandler http.Handler) *http.ServeMux {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"name":"Supervisor","version":"1.0.0","tools":["run","machines","status","result","events","jobs","link","ack_capture","restore_capture","cancel","models","sessions","session","steer","message","schedule","agents","agent","prompt"],"registry":"/api/agents/register"}`))
+		tools := make([]string, 0, len(supervisorToolNames))
+		for _, name := range supervisorToolNames {
+			if !disabledServices[name] {
+				tools = append(tools, name)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"name": "Supervisor", "version": "1.0.0", "tools": tools, "registry": "/api/agents/register"})
 	})
 	return mux
 }
@@ -2361,30 +2374,46 @@ func main() {
 	}
 
 	var err error
+	disabledServices, err = parseDisabledServices(os.Getenv("SUPERVISOR_DISABLED_SERVICES"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	globalStore, err = newJobStore(baseDir)
 	if err != nil {
 		log.Fatalf("Failed to initialize job store: %v", err)
 	}
 
-	globalSchedules, err = newScheduleStore(baseDir)
-	if err != nil {
-		log.Fatalf("Failed to initialize schedule store: %v", err)
+	if !disabledServices["schedule"] {
+		globalSchedules, err = newScheduleStore(baseDir)
+		if err != nil {
+			log.Fatalf("Failed to initialize schedule store: %v", err)
+		}
 	}
-	globalIdempotency, err = newIdempotencyStore(baseDir, supervisorIdempotencyLookup)
-	if err != nil {
-		log.Fatalf("Failed to initialize idempotency store: %v", err)
+	if !disabledServices["idempotency"] {
+		globalIdempotency, err = newIdempotencyStore(baseDir, supervisorIdempotencyLookup)
+		if err != nil {
+			log.Fatalf("Failed to initialize idempotency store: %v", err)
+		}
 	}
-	globalSchedules.reconcile()
+	if globalSchedules != nil {
+		globalSchedules.reconcile()
+	}
 	globalStore.resumeBackendJobs()
-	globalCrons, err = newCronStore(baseDir)
-	if err != nil {
-		log.Fatalf("Failed to initialize cron store: %v", err)
+	if !disabledServices["cron"] {
+		globalCrons, err = newCronStore(baseDir)
+		if err != nil {
+			log.Fatalf("Failed to initialize cron store: %v", err)
+		}
 	}
-	globalGrokAsks, err = newGrokAskStore(baseDir)
-	if err != nil {
-		log.Fatalf("Failed to initialize grok ask store: %v", err)
+	if !disabledServices["grok_asks"] {
+		globalGrokAsks, err = newGrokAskStore(baseDir)
+		if err != nil {
+			log.Fatalf("Failed to initialize grok ask store: %v", err)
+		}
 	}
-	startCaptureRetentionWorker()
+	if !disabledServices["retention"] {
+		startCaptureRetentionWorker()
+	}
 
 	globalAgents, err = newAgentRegistry(baseDir)
 	if err != nil {
@@ -2392,8 +2421,12 @@ func main() {
 	}
 	globalAgents.startReaper(15 * time.Second)
 
-	globalCrons.startTicker()
-	startCompletionOutbox()
+	if globalCrons != nil {
+		globalCrons.startTicker()
+	}
+	if !disabledServices["callbacks"] {
+		startCompletionOutbox()
+	}
 	if globalAgents.auth.disabled {
 		log.Printf("Agent registry: registration DISABLED (SUPERVISOR_REGISTRY_DISABLED)")
 	} else if globalAgents.auth.tokenPath != "" {

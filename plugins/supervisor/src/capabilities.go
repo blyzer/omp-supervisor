@@ -34,15 +34,19 @@ func handleCapabilities(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallTo
 		actions[action] = rule.allowsOp("cron", map[string]any{"action": action})
 	}
 	operations["cron"] = map[string]any{"ready": globalCrons != nil, "actions": actions}
-	targets, err := loadCallbackWebhookTargets()
+	configured := false
+	if !disabledServices["callbacks"] {
+		targets, err := loadCallbackWebhookTargets()
+		configured = err == nil && len(targets) > 0
+	}
 	return jsonToolResult(map[string]any{
-		"protocolVersion": 1,
-		"implementation":  map[string]string{"name": "omp-supervisor", "distribution": "blyzer", "version": "0.7.2"},
-		"launch_options":  map[string]string{"max_cost": "omp hosts only", "max_time": "target dependent"},
-		"operations":      operations,
+		"protocolVersion": 1, "services": serviceStates(),
+		"implementation": map[string]string{"name": "omp-supervisor", "distribution": "blyzer", "version": "0.7.2"},
+		"launch_options": map[string]string{"max_cost": "omp hosts only", "max_time": "target dependent"},
+		"operations":     operations,
 		"completion": map[string]bool{
-			"notify_on_completion":         true,
-			"callback_webhooks_configured": err == nil && len(targets) > 0,
+			"notify_on_completion":         !disabledServices["callbacks"],
+			"callback_webhooks_configured": configured,
 		},
 	})
 }

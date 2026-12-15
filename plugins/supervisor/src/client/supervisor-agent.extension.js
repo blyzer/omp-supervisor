@@ -487,7 +487,21 @@ function parseRecord(text) {
     return void 0;
   }
 }
+var bootstrapInFlight;
+function onDemand(endpoint) {
+  return process.env.SUPERVISOR_BOOTSTRAP === "on-demand" && endpoint.mode === "hub-local" && endpoint.mcpSource === "hub url" && !endpoint.invalid;
+}
 async function callSupervisorTool(endpoint, name, args, { signal, timeoutMs = 3e4 } = {}) {
+  if (signal?.aborted) return { ok: false, error: "aborted" };
+  if (name !== "capabilities" && onDemand(endpoint)) {
+    bootstrapInFlight ??= ensureSupervisorService().finally(() => {
+      bootstrapInFlight = void 0;
+    });
+    if (!await bootstrapInFlight) return { ok: false, error: "Local Supervisor unavailable. Check SUPERVISOR_BINARY or run npm run build:hub." };
+    const current = resolveEndpoint();
+    if (current.mcpUrl !== endpoint.mcpUrl) return { ok: false, error: "Supervisor endpoint changed during bootstrap" };
+    endpoint = current;
+  }
   if ((name === "run" || name === "schedule") && args.idempotency_key !== void 0) {
     const probe = await callSupervisorTool(endpoint, "capabilities", {}, { signal, timeoutMs: 5e3 });
     if (!probe.ok || !confirmsRetry(probe.text, name)) {
@@ -2184,7 +2198,8 @@ function supervisorAgent(pi) {
     if (pluginTracks()) tracker.start(ctx);
     if (!ctx.hasUI && process.env.SUPERVISOR_AGENT_FORCE !== "1")
       return;
-    if (process.env.SUPERVISOR_BOOTSTRAP !== "0" && resolveEndpoint().mode === "hub-local") {
+    if (onDemand(resolveEndpoint())) return;
+    if (!["0", "on-demand"].includes(process.env.SUPERVISOR_BOOTSTRAP ?? "") && resolveEndpoint().mode === "hub-local") {
       try {
         const wasRunning = await supervisorHealthy(localUrl());
         if (await ensureSupervisorService()) {

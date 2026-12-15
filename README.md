@@ -54,6 +54,25 @@ Set global OMP settings or override them at startup with `SUPERVISOR_FEATURE_REM
 - `disabled` suppresses that plugin tool. Existing host tools and the explicit `/supervisor cron` command remain available.
 - Tracking accepts `auto` (only for plugin-owned jobs) or `disabled` (read results by job ID). Restart OMP after changing these settings.
 
+### Startup and shared services
+
+Client settings apply to one installation. To defer local startup until an explicit Supervisor operation, set `SUPERVISOR_BOOTSTRAP=on-demand`. The default local endpoint then operates in tool-only mode. It skips interactive enrollment and inbox polling. Concurrent calls share one startup attempt. Status and discovery probes never start a process. Keep the default for interactive agent registration. An explicitly configured remote hub stays external.
+
+Fabric's direct provider connects to an existing hub over MCP. A local Fabric session or resident agent can run without this plugin. Startup through the plugin is triggered by its own tools, not by an independent MCP client.
+
+Set `SUPERVISOR_DISABLED_SERVICES` **on the Go hub** before startup to skip optional services across all clients. For example, `SUPERVISOR_DISABLED_SERVICES=cron,schedule,grok_asks,retention` keeps durable keyed launches and completion delivery. Unset means all services are enabled. Unknown names fail startup. Restart the hub to apply changes.
+
+| Name | Effect while disabled |
+| --- | --- |
+| `cron` | Skip cron storage, ticker and tool registration |
+| `schedule` | Skip the follow-up store, recovery and tool. Cron still receives job completion events |
+| `grok_asks` | Skip the pending Grok ask store |
+| `retention` | Skip the startup and periodic capture retention worker |
+| `idempotency` | Skip the deduplication store and reject keyed launches |
+| `callbacks` | Skip the completion outbox worker and refuse new completion requests |
+
+Discovery reports the flags under `services`. Check operation readiness and caller permissions separately. Jobs and the agent registry remain core services. These switches do not shrink the binary. Existing state files remain on disk. Drain pending work before disabling services, including schedules that need callbacks. Re-enabling can reconcile overdue work according to the saved schedule or cron policy.
+
 ### Plugin install
 
 Install the plugin inside `omp`:

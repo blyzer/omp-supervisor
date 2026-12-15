@@ -290,3 +290,14 @@ test("disabled and native-only modes do not install substitutes", async () => {
     expect(await h.run("status")).toContain("compatible active native tool required");
   } finally { await h.stop(); }
 });
+
+test("on-demand local sessions do not start a hub until the first explicit operation", async () => {
+  process.env.SUPERVISOR_BOOTSTRAP = "on-demand";
+  const h = harness({nativeRemote:false});
+  try {
+    await h.start();
+    expect(h.calls).toHaveLength(0);
+    await h.run("cron list");
+    expect(h.calls.map(c => c.path)).toEqual(["/health","/mcp"]);
+  } finally {await h.stop();}
+});

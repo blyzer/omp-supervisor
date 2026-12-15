@@ -102,6 +102,9 @@ func newIdempotencyStore(baseDir string, lookup idempotencyLookup) (*Idempotency
 			log.Printf("Warning: skipping idempotency record %s: name does not match its kind, scope and key", name)
 			continue
 		}
+		if rec.Kind == idempotencySchedule && disabledServices["schedule"] {
+			continue
+		}
 		if rec.State == idempotencyLaunching {
 			s.recoverLocked(id, &rec, lookup)
 		}

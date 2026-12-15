@@ -457,7 +457,23 @@ function parseRecord(text) {
     }
 }
 
+// Only the plugin starts a local process. Fabric and explicit MCP clients
+// remain connection-only, and status probes must never start a hub.
+let bootstrapInFlight: Promise<boolean> | undefined;
+function onDemand(endpoint: ReturnType<typeof resolveEndpoint>) {
+    return process.env.SUPERVISOR_BOOTSTRAP === "on-demand" &&
+        endpoint.mode === "hub-local" && endpoint.mcpSource === "hub url" && !endpoint.invalid;
+}
+
 async function callSupervisorTool(endpoint: ReturnType<typeof resolveEndpoint>, name: string, args: Record<string, unknown>, { signal, timeoutMs = 30000 }: {signal?:AbortSignal;timeoutMs?:number} = {}) {
+    if (signal?.aborted) return { ok: false, error: "aborted" };
+    if (name !== "capabilities" && onDemand(endpoint)) {
+        bootstrapInFlight ??= ensureSupervisorService().finally(() => { bootstrapInFlight = undefined; });
+        if (!await bootstrapInFlight) return { ok: false, error: "Local Supervisor unavailable. Check SUPERVISOR_BINARY or run npm run build:hub." };
+        const current = resolveEndpoint();
+        if (current.mcpUrl !== endpoint.mcpUrl) return { ok: false, error: "Supervisor endpoint changed during bootstrap" };
+        endpoint = current;
+    }
     if ((name === "run" || name === "schedule") && args.idempotency_key !== undefined) {
         const probe = await callSupervisorTool(endpoint, "capabilities", {}, { signal, timeoutMs: 5000 });
         if (!probe.ok || !confirmsRetry(probe.text, name)) {
@@ -2166,7 +2182,10 @@ export default function supervisorAgent(pi: SupervisorHost) {
         if (pluginTracks()) tracker.start(ctx);
         if (!ctx.hasUI && process.env.SUPERVISOR_AGENT_FORCE !== "1")
             return;
-        if (process.env.SUPERVISOR_BOOTSTRAP !== "0" && resolveEndpoint().mode === "hub-local") {
+        // Local on-demand mode is tool-only. Enrollment and inbox polling
+        // would otherwise contact the hub even in a session with no jobs.
+        if (onDemand(resolveEndpoint())) return;
+        if (!["0", "on-demand"].includes(process.env.SUPERVISOR_BOOTSTRAP ?? "") && resolveEndpoint().mode === "hub-local") {
             try {
                 const wasRunning = await supervisorHealthy(localUrl());
                 if (await ensureSupervisorService()) {
