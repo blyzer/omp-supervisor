@@ -1361,7 +1361,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithBoolean("revoke", mcp.Description("Drop the registration and invalidate its agent token (default: false)")),
 		mcp.WithBoolean("include_queue", mcp.Description("Include the full queued prompt list (default: false; each item capped at max_chars)")),
 		mcp.WithBoolean("include_history", mcp.Description("Include acknowledged deliveries, or a grok-* peer's retained asks (default: false; each item capped at max_chars)")),
-		mcp.WithString("request_id", mcp.Description("grok-* peers only: return this ask (from prompt's request_id or the history list) with its status and full answer")),
+		mcp.WithString("request_id", mcp.Description("registered ask deliveries and grok-* peers: return this ask (from prompt's request_id or the history list) with its status and full answer")),
 		mcp.WithNumber("max_chars", mcp.Description("Max characters per included queue/history item (default: 4000, max: 8000)")),
 	)
 	s.AddTool(agentTool, handleAgent)
@@ -1370,7 +1370,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithDescription("Send a prompt into an OMP session. Registered agents poll their inbox; Supervisor children use RPC. Only an exact configured grok-* ID explicitly selects a one-shot webhook and waits for its callback; display names and generic aliases never select Grok. A grok ask is stored before sending and returns a request_id; if no answer arrives within wait_seconds it stays open, and a late answer is retrievable with agent{agent_id, request_id} without resending."),
 		mcp.WithString("agent_id", mcp.Required(), mcp.Description("OMP agent ID (session_id, name, or job ID also resolve), or an exact configured grok-* ID")),
 		mcp.WithString("text", mcp.Required(), mcp.Description("Prompt to deliver (message and prompt are accepted aliases)")),
-		mcp.WithString("mode", mcp.Description("OMP only: steer = interrupt (default), aside = non-aborting peer input, follow_up = after the current turn. Webhook prompts have no session queue semantics.")),
+		mcp.WithString("mode", mcp.Description("OMP only: steer = interrupt (default), aside = non-aborting peer input, follow_up = after the current turn, ask = explicit reply from an opted-in registered agent with agent source. Webhook prompts have no session queue semantics.")),
 		mcp.WithNumber("wait_seconds", mcp.Description("How long to wait for the agent to pick the prompt up (default 10, 0 = return immediately). grok-* asks: how long to wait for the answer (default 120, max 300)")),
 		mcp.WithString("wait_for", mcp.Description("delivered = wait for pickup (default); ack = wait for the agent's reply/result; none = do not wait (grok-* asks return once the webhook accepted the ask)")),
 		mcp.WithString("from", mcp.Description("Optional label for who sent this prompt (shown in the agent's delivery history)")),

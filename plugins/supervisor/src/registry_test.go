@@ -524,3 +524,34 @@ func TestEnqueueLimits(t *testing.T) {
 		t.Fatalf("enqueue to unknown agent returned %v, want errUnknownAgent", err)
 	}
 }
+
+func TestExplicitConsultation(t *testing.T) {
+	r, srv := newTestRegistry(t, testEnrollToken)
+	source := &PromptSource{Kind: "agent", From: "reviewer"}
+	old, _ := registerTestAgent(t, srv, map[string]any{"machine": "old"})
+	if _, err := r.enqueue(old, "q", "ask", "", source); err == nil {
+		t.Fatal("accepted without opt-in")
+	}
+	id, _ := registerTestAgent(t, srv, map[string]any{"machine": "new", "capabilities": []string{"ask"}})
+	if _, err := r.enqueue(id, "q", "ask", "", nil); err == nil {
+		t.Fatal("accepted without source")
+	}
+	d, err := r.enqueue(id, "q", "ask", "", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := r.agents[id]
+	r.claimQueue(ag)
+	if r.ack(ag, d.ID, "ok", "", "") == nil {
+		t.Fatal("accepted empty ack")
+	}
+	if err := r.ack(ag, d.ID, "ok", "answer", ""); err != nil {
+		t.Fatal(err)
+	}
+	if r.ack(ag, d.ID, "ok", "different", "") == nil {
+		t.Fatal("overwrote answer")
+	}
+	if r.findDelivery(id, d.ID).Result != "answer" {
+		t.Fatal("missing answer")
+	}
+}

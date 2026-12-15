@@ -2082,6 +2082,25 @@ export default function supervisorAgent(pi: SupervisorHost) {
         cronOwner = decision.label;
     };
     if (!pi.getAllTools) chooseCron([]);
+    const acceptAsks = process.env.SUPERVISOR_ACCEPT_ASKS === "1";
+    const questions = new Map<string, (text: string) => Promise<void>>();
+    if (acceptAsks) {
+        const { Type } = pi.typebox;
+        const answerTool = {
+            name: "supervisor_answer",
+            label: "Answer Supervisor question",
+            description: "Send only the provided reply to the requesting peer for a pending Supervisor question.",
+            parameters: Type.Object({ id: Type.String(), text: Type.String() }),
+            async execute(_callId: string, { id, text }: { id: string; text: string }) {
+                const reply = questions.get(id);
+                if (!reply || !text.trim()) throw new Error("Expected a pending question ID and nonempty reply");
+                questions.delete(id);
+                await reply(text);
+                return { content: [{ type: "text", text: "Answer submitted." }], details: { id } };
+            },
+        };
+        pi.registerTool(answerTool);
+    }
     let stopCurrent = async () => { };
     let onAgentEnd: (event:{messages:unknown[];willContinue?:boolean})=>void = () => { };
     let onTurn: (busy:boolean)=>void = () => { };
@@ -2170,9 +2189,10 @@ export default function supervisorAgent(pi: SupervisorHost) {
             return { input: { ...input, sender_session_id: sessionId } };
         return undefined;
     });
-    pi.on("session_shutdown", async () => { generation++; tracker.stop(); await stopCurrent(); });
+    pi.on("session_shutdown", async () => { generation++; questions.clear(); tracker.stop(); await stopCurrent(); });
     pi.on("session_start", async (_event, ctx) => {
         const currentGeneration = ++generation;
+        questions.clear();
         await stopCurrent();
         if (generation !== currentGeneration)
             return;
@@ -2304,7 +2324,7 @@ export default function supervisorAgent(pi: SupervisorHost) {
             registrationPromise = (async () => {
                 const result = await api("POST", "/api/agents/register", enrollToken, {
                     name, machine, harness: "omp-tty", version: process.env.OMP_VERSION || "", pid: process.pid,
-                    capabilities: ["prompt", "steer", "aside", "follow_up"],
+                    capabilities: ["prompt", "steer", "aside", "follow_up", ...(acceptAsks ? ["ask"] : [])],
                     labels: { platform: process.platform, surface: "interactive", client_protocol: "reply-ack-v2" },
                     ttl_seconds: ttlSeconds, ...identity(),
                 });
@@ -2396,20 +2416,21 @@ export default function supervisorAgent(pi: SupervisorHost) {
                     await api("POST", `/api/agents/${encodeURIComponent(agentId)}/ack`, agentToken, {
                         delivery_id: delivery.id, status: outcome.status, result: outcome.status === "ok" ? outcome.reply : "", error: outcome.error,
                     });
-                    return;
+                    return true;
                 }
                 catch (error) {
                     if (stopped)
-                        return;
+                        return false;
                     if (attempt >= ACK_ATTEMPTS || [400, 401, 403, 404].includes(error?.status)) {
                         pi.logger?.warn?.("Supervisor ack failed; the sender will not see this delivery's outcome", {
                             deliveryId: delivery.id, status: error?.status ?? null, code: error?.code ?? null, attempts: attempt,
                         });
-                        return;
+                        return false;
                     }
                     await sleep(retryDelay(attempt - 1, error?.retryAfterMs));
                 }
             }
+            return false;
         };
         const sentAtMs = delivery => {
             for (const key of ["created_at", "sent_at"]) {
@@ -2420,11 +2441,20 @@ export default function supervisorAgent(pi: SupervisorHost) {
             return undefined;
         };
         const inject = (delivery, idle) => {
-            const deliverAs = delivery.mode === "follow_up" ? "followUp" : delivery.mode === "aside" ? "aside" : "steer";
+            const asking = delivery.mode === "ask";
+            const deliverAs = asking || delivery.mode === "follow_up" ? "followUp" : delivery.mode === "aside" ? "aside" : "steer";
             const options = idle && deliverAs !== "aside" ? undefined : { deliverAs };
             let pending;
             try {
                 const source = agentPromptSource(delivery.source);
+                if (asking) {
+                    if (!acceptAsks || !source || questions.size >= 64) throw new Error("Cannot accept question");
+                    questions.set(delivery.id, async text => {
+                        const outcome = { status: "ok", reply: text, error: "" };
+                        remember(delivery.id, outcome);
+                        if (!await ack(delivery, outcome)) throw new Error("Supervisor did not confirm the answer");
+                    });
+                }
                 if (source) {
                     const from = source.from;
                     const fromPeer = {};
@@ -2439,9 +2469,11 @@ export default function supervisorAgent(pi: SupervisorHost) {
                         details.fromPeer = fromPeer;
                     pi.sendMessage({
                         customType: "irc:incoming",
-                        content: `<irc>\nIncoming message from agent \`${from}\`:\n\n${delivery.text}\n</irc>`,
+                        content: `<irc>\nIncoming message from agent \`${from}\`:\n\n${delivery.text}\n</irc>` +
+                            (asking ? "\nReply explicitly with supervisor_answer using id " + delivery.id + " and text containing only your answer." : ""),
                         display: true, attribution: "agent", details,
                     }, options ? { ...options, triggerTurn: true } : { triggerTurn: true });
+                    if (asking) return { injected: true };
                     const outcome = { status: "ok", reply: "", error: "" };
                     remember(delivery.id, outcome);
                     return { outcome, injected: true };
@@ -2454,6 +2486,7 @@ export default function supervisorAgent(pi: SupervisorHost) {
                 return { reply: pending.promise, injected: true };
             }
             catch (error) {
+                if (asking) questions.delete(delivery.id);
                 pending?.cancel();
                 const outcome = { status: "error", reply: "", error: error?.message === "Invalid agent message source" ? error.message : "Unable to inject Supervisor delivery." };
                 remember(delivery.id, outcome);
@@ -2493,6 +2526,7 @@ export default function supervisorAgent(pi: SupervisorHost) {
                 for (const delivery of deliveries) {
                     if (stopped)
                         break;
+                    if (questions.has(delivery.id)) continue;
                     const cached = outcomes.get(delivery.id);
                     if (cached) {
                         pending.push(ack(delivery, cached));

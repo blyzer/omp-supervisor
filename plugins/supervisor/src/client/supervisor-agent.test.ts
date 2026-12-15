@@ -87,3 +87,41 @@ test("refuses Supervisor deliveries addressed to this session and stamps the sen
  expect(await toolCall({type:"tool_call",toolCallId:"c",toolName:"mcp__bifrost__executeToolCode",input:{code:"result = Supervisor.agents()"}},ctx)).toBeUndefined();
  await hooks.get("session_shutdown")();
 });
+
+test("opted-in consultations return only an explicit answer once", async () => {
+ const old = process.env.SUPERVISOR_ACCEPT_ASKS;
+ process.env.SUPERVISOR_ACCEPT_ASKS="1";
+ process.env.SUPERVISOR_URL="http://127.0.0.1:18200";
+ process.env.SUPERVISOR_TOKEN="test-enrollment";
+ const hooks=new Map(), tools=new Map(), acks=[], messages=[];
+ let poll, capabilities;
+ globalThis.fetch=async(url,opts)=>{
+  const path=new URL(url).pathname;
+  if(path.endsWith("/register")){
+   capabilities=JSON.parse(opts.body).capabilities;
+   return Response.json({agent_id:"agt_test",agent_token:"test-session"});
+  }
+  if(path.endsWith("/inbox"))return Response.json({deliveries:[{id:"d1",mode:"ask",text:"question",source:{kind:"agent",from:"peer"}}]});
+  if(path.endsWith("/ack"))acks.push(JSON.parse(opts.body));
+  return Response.json({ok:true});
+ };
+ try {
+  supervisorAgent({on:(event,fn)=>hooks.set(event,fn),registerCommand(){},registerTool:t=>tools.set(t.name,t),
+   typebox:{Type:new Proxy({},{get:()=>()=>({})})},sendMessage:m=>messages.push(m)});
+  await hooks.get("session_start")({}, {hasUI:true,cwd:"/test",sessionManager:{getSessionId:()=>"s"},ui:{notify(){}},
+   isIdle:()=>false,setTimeout:fn=>{poll=fn;return 1},setInterval:()=>2,clearTimer(){}});
+  expect(capabilities).toContain("ask");
+  await poll(); await poll();
+  expect(messages).toHaveLength(1);
+  expect(messages[0].content).toContain("supervisor_answer");
+  hooks.get("agent_end")({messages:[{role:"assistant",content:"private"}]});
+  expect(acks).toHaveLength(0);
+  const answer=tools.get("supervisor_answer").execute;
+  await answer("call",{id:"d1",text:"explicit"});
+  expect(acks).toEqual([{delivery_id:"d1",status:"ok",result:"explicit",error:""}]);
+  await expect(answer("call",{id:"d1",text:"second"})).rejects.toThrow();
+ } finally {
+  await hooks.get("session_shutdown")();
+  if(old===undefined)delete process.env.SUPERVISOR_ACCEPT_ASKS;else process.env.SUPERVISOR_ACCEPT_ASKS=old;
+ }
+});

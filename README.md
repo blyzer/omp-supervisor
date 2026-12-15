@@ -791,3 +791,25 @@ The tests require Bun. The check compiles the sources and fails if any checked-i
 | `client/omp-rpc-host.mts` | `src/client/omp-rpc-host.mjs` |
 
 The build bundles local modules in memory using esbuild. Keep external runtime imports limited to Node built-ins so each file can still be deployed individually. The capability modules also pass a separate strict TypeScript check.
+
+## Explicit peer consultations
+
+Set `SUPERVISOR_ACCEPT_ASKS=1` on a receiving interactive OMP client before startup to advertise the `ask` capability and register `supervisor_answer`. The default is off. Choose a peer you trust to receive the question. The Go hub uses its existing agent queue and starts no additional service for registered consultations.
+
+Call the hub's `prompt` with an exact registered agent ID, agent source and your actual sender session ID.
+
+```json
+{
+  "agent_id": "agt_REPLACE_WITH_EXACT_ID",
+  "sender_session_id": "YOUR_SESSION_ID",
+  "source": { "kind": "agent", "from": "reviewer" },
+  "mode": "ask",
+  "text": "Which tests passed?",
+  "wait_for": "ack",
+  "wait_seconds": 10
+}
+```
+
+The receiving agent explicitly calls `supervisor_answer({ id, text })` using the delivery ID shown in its message. The bridge never forwards the whole turn as the peer reply. Ordinary agent messages still acknowledge delivery without returning an answer. A client can hold up to 64 pending questions per session. Ending the session clears unanswered client requests.
+
+If the response is queued or delivered, call `agent` with the same agent_id and the returned delivery_id as request_id. An acked request contains result. Lookup is limited to retained deliveries. Sending another prompt creates a separate delivery. The existing Grok webhook still uses its own request_id and grok_asks service. Model consultations through Fabric and OMP are independent of both hub paths.

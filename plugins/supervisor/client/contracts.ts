@@ -37,6 +37,7 @@ export interface LaunchRequest {
 
 // Only the OMP hooks this standalone extension needs at registration time.
 export interface SupervisorHost {
+    typebox: { Type: { Object(properties: Record<string, unknown>): unknown; String(): unknown } };
     pi?: { settings?: { getGlobalSettings?(): { supervisor?: { features?: Record<string, string> } } } };
     getAllTools?(): CatalogTool[];
     getActiveTools?(): string[];

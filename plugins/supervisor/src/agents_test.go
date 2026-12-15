@@ -616,3 +616,21 @@ func TestPromptAckResultIsCapped(t *testing.T) {
 		t.Fatalf("ack result should be head-cut, got %q", result[:min(32, len(result))])
 	}
 }
+
+func TestConsultationRoundTrip(t *testing.T) {
+	srv := newTestStack(t)
+	id, token := registerTestAgent(t, srv, map[string]any{"machine": "host", "capabilities": []string{"ask"}})
+	args := map[string]any{"agent_id": id, "mode": "ask", "text": "question", "wait_for": "none", "source": map[string]any{"kind": "agent", "from": "reviewer"}}
+	result, receipt := callTool(t, handlePrompt, args)
+	if result.IsError || receipt["status"] != "queued" {
+		t.Fatalf("prompt: %v", receipt)
+	}
+	rid := receipt["delivery_id"]
+	doJSON(t, http.MethodGet, srv.URL+"/api/agents/"+id+"/inbox?wait=0", token, nil)
+	doJSON(t, http.MethodPost, srv.URL+"/api/agents/"+id+"/ack", token, map[string]any{"delivery_id": rid, "status": "ok", "result": "answer"})
+	_, reply := callTool(t, handleAgent, map[string]any{"agent_id": id, "request_id": rid})
+	row, _ := reply["request"].(map[string]any)
+	if row["id"] != rid || row["result"] != "answer" || row["status"] != "acked" {
+		t.Fatalf("reply: %v", reply)
+	}
+}
